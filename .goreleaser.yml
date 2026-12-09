@@ -51,18 +51,11 @@ checksum:
   name_template: "{{ .ProjectName }}_{{ .Version }}_SHA256SUMS"
   algorithm: sha256
 
+# Fork (matabar/terraform-provider-github): no GPG signature. The fork has no
+# signing key to keep, and its consumer installs the provider from a filesystem
+# mirror, where OpenTofu checks the lock file's hashes, not signatures. The
+# keyless cosign bundle and the build provenance attestation stay.
 signs:
-  - id: gpg
-    cmd: gpg
-    args:
-      - --batch
-      - --local-user
-      - "{{ .Env.GPG_FINGERPRINT }}"
-      - --output
-      - "${signature}"
-      - --detach-sign
-      - "${artifact}"
-    artifacts: checksum
   - id: cosign
     signature: "${artifact}.sbom.json.bundle"
     cmd: cosign
@@ -75,6 +68,9 @@ signs:
     artifacts: checksum
 
 release:
+  # Fork: tags carry a prerelease version (v6.14.0-pvr.1), so the GitHub
+  # release is marked as a prerelease.
+  prerelease: auto
   extra_files:
     - glob: terraform-registry-manifest.json
       name_template: "{{ .ProjectName }}_{{ .Version }}_manifest.json"
