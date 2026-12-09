@@ -196,6 +196,7 @@ The overall status of each resource or data source is captured in this document 
 | `github_repository_file` | ❓ | ❓ | ❓ | ❓ | ⚠️ | ❌ | ❓ |
 | `github_repository_milestone` | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
 | `github_repository_pages` | ❓ | ❓ | ❓ | ❓ | ⚠️ | ❌ | ❓ |
+| `github_repository_private_vulnerability_reporting` | ❓ | ✅ | ✅ | ✅ | ✅ | ⚠️ | ✅ |
 | `github_repository_project` (🚫) | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
 | `github_repository_pull_request` | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ |
 | `github_repository_ruleset` | ❓ | ❓ | ❓ | ❓ | ⚠️ | ⚠️ | ❓ |
