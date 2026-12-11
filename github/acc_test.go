@@ -339,7 +339,7 @@ func listSweepRepositories(ctx context.Context, client *github.Client, owner str
 	var all []*github.Repository
 
 	if slices.Contains(orgTestModes, testMode(os.Getenv("GH_TEST_AUTH_MODE"))) {
-		opts := &github.RepositoryListByOrgOptions{ListOptions: github.ListOptions{PerPage: 100}}
+		opts := &github.RepositoryListByOrgOptions{PerPage: 100}
 		for {
 			repos, resp, err := client.Repositories.ListByOrg(ctx, owner, opts)
 			if err != nil {
@@ -357,7 +357,7 @@ func listSweepRepositories(ctx context.Context, client *github.Client, owner str
 
 	opts := &github.RepositoryListByAuthenticatedUserOptions{
 		Affiliation: "owner",
-		ListOptions: github.ListOptions{PerPage: 100},
+		PerPage:     100,
 	}
 	for {
 		repos, resp, err := client.Repositories.ListByAuthenticatedUser(ctx, opts)
