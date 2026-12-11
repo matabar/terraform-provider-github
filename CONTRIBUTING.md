@@ -232,7 +232,7 @@ Acceptance tests create real GitHub resources prefixed with `tf-acc-test-`. If t
 make sweep
 ```
 
-This removes leaked test repositories and teams matching the `tf-acc-test-` prefix.
+This removes leaked test repositories and teams matching the `tf-acc-test-` prefix. The target sets `TF_ACC=1` itself, because the provider runs sweepers only when it is set. In individual mode it lists all of the authenticated user's own repositories, public and private, and in organization mode all of the organization's repositories; it deletes only names starting with `tf-acc-test-`.
 
 ### GitHub Organization
 

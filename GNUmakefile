@@ -81,7 +81,7 @@ testacc:
 
 sweep:
 	@echo "WARNING: This will destroy infrastructure. Use only in development accounts."
-	go test $(TESTACC) -v -sweep=$(SWEEP) $(SWEEPARGS)
+	TF_ACC=1 go test $(TESTACC) -v -sweep=$(SWEEP) $(SWEEPARGS)
 
 generatedocs:
 	@cd tools; go generate ./...

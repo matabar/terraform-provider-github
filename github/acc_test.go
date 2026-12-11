@@ -313,15 +313,9 @@ func sweepRepositories(_ string) error {
 	owner := testAccConf.meta.name
 	ctx := context.Background()
 
-	var repos []*github.Repository
-	var err2 error
-	if slices.Contains(orgTestModes, testMode(os.Getenv("GH_TEST_AUTH_MODE"))) {
-		repos, _, err2 = client.Repositories.ListByOrg(ctx, owner, nil)
-	} else {
-		repos, _, err2 = client.Repositories.ListByUser(ctx, owner, nil)
-	}
-	if err2 != nil {
-		return err2
+	repos, err := listSweepRepositories(ctx, client, owner)
+	if err != nil {
+		return err
 	}
 
 	for _, r := range repos {
@@ -335,6 +329,49 @@ func sweepRepositories(_ string) error {
 	}
 
 	return nil
+}
+
+// listSweepRepositories returns every repository the sweeper may consider,
+// across all pages. In organization modes these are the organization's
+// repositories. In individual mode they are the authenticated user's own
+// repositories of every visibility: ListByUser would return only public ones.
+func listSweepRepositories(ctx context.Context, client *github.Client, owner string) ([]*github.Repository, error) {
+	var all []*github.Repository
+
+	if slices.Contains(orgTestModes, testMode(os.Getenv("GH_TEST_AUTH_MODE"))) {
+		opts := &github.RepositoryListByOrgOptions{ListOptions: github.ListOptions{PerPage: 100}}
+		for {
+			repos, resp, err := client.Repositories.ListByOrg(ctx, owner, opts)
+			if err != nil {
+				return nil, err
+			}
+
+			all = append(all, repos...)
+			if resp.NextPage == 0 {
+				return all, nil
+			}
+
+			opts.Page = resp.NextPage
+		}
+	}
+
+	opts := &github.RepositoryListByAuthenticatedUserOptions{
+		Affiliation: "owner",
+		ListOptions: github.ListOptions{PerPage: 100},
+	}
+	for {
+		repos, resp, err := client.Repositories.ListByAuthenticatedUser(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+
+		all = append(all, repos...)
+		if resp.NextPage == 0 {
+			return all, nil
+		}
+
+		opts.Page = resp.NextPage
+	}
 }
 
 func skipUnauthenticated(t *testing.T) {
