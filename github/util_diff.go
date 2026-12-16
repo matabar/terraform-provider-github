@@ -18,6 +18,11 @@ import (
 
 // diffRepository checks if the repository has changed and forces a new resource if the repository ID does not match.
 // The resource must have both "repository" and "repository_id" attributes.
+//
+// A changed repository is only kept as an in-place update when the new name can be read now and has the same ID (a
+// rename). When the new repository is unknown or cannot be found at plan time, for example because it is created in
+// the same apply, a new resource is forced: deciding on an update then would turn into a replacement during apply,
+// once the repository exists with another ID, and Terraform rejects a final plan whose action changed.
 func diffRepository(ctx context.Context, diff *schema.ResourceDiff, m any) error {
 	if len(diff.Id()) == 0 {
 		return nil
@@ -26,6 +31,11 @@ func diffRepository(ctx context.Context, diff *schema.ResourceDiff, m any) error
 	ctx = tflog.SetField(ctx, "id", diff.Id())
 
 	if diff.HasChange("repository") {
+		if !diff.NewValueKnown("repository") {
+			tflog.Info(ctx, "New repository is not known yet, cannot verify if repository change is a rename. Forcing new resource.")
+			return diff.ForceNew("repository")
+		}
+
 		meta, _ := m.(*Owner)
 		client := meta.v3client
 		owner := meta.name
@@ -56,8 +66,8 @@ func diffRepository(ctx context.Context, diff *schema.ResourceDiff, m any) error
 		repo, _, err := client.Repositories.Get(ctx, owner, repoName)
 		if err != nil {
 			if ghErr, ok := errors.AsType[*github.ErrorResponse](err); ok && ghErr.Response.StatusCode == http.StatusNotFound {
-				tflog.Info(ctx, "Repository not found, assuming it was deleted and will be recreated. Forcing new resource.", map[string]any{"repository": repoName})
-				return nil
+				tflog.Info(ctx, "New repository not found, it may be created in the same apply. Forcing new resource.", map[string]any{"repository": repoName})
+				return diff.ForceNew("repository")
 			}
 
 			return err
