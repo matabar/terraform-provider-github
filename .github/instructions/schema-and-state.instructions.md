@@ -92,8 +92,8 @@ without triggering a destroy/recreate cycle:
   read of a move and the delete from the old repository, so the shared
   cases in `TestDiffRepositoryMove` and `TestRepositoryMoveUpdate` run
   against it; extend the entry's fields where a resource needs more.
-- `diffRepository`, which forces a replacement when the repository ID
-  differs, is being retired: do not use it on new resources.
+- A resource that cannot move marks `repository` as `ForceNew` in its
+  schema instead; `diffRepositoryMove` is the only repository CustomizeDiff.
 
 Flag any new resource that takes a repository as required input but is
 missing this pattern.
