@@ -271,6 +271,71 @@ func checkSecretBody(key testSecretKey) func(body []byte) error {
 	}
 }
 
+// releaseMoveTestResource returns the entry of github_release. Its resource
+// ID is the release ID, which a move takes from the response that creates the
+// release in the new repository (200), so the delete from the old repository
+// must use the ID from the prior state (100). The release is not read after an
+// update or a move, because the responses that update or create it fill the
+// computed attributes.
+func releaseMoveTestResource() repositoryMoveTestResource {
+	checkCreate := func(body []byte) error {
+		var req github.CreateReleaseRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			return err
+		}
+		if req.TagName != "v1.0.0" || req.GetTargetCommitish() != "main" || req.GetDraft() || req.GetPrerelease() || req.GetName() != "My Release" {
+			return fmt.Errorf("unexpected create request: %s", body)
+		}
+		return nil
+	}
+
+	return repositoryMoveTestResource{
+		name: "github_release",
+		res:  resourceGithubRelease,
+		state: map[string]string{
+			"tag_name":               "v1.0.0",
+			"target_commitish":       "main",
+			"name":                   "My Release",
+			"draft":                  "false",
+			"prerelease":             "false",
+			"generate_release_notes": "false",
+			"release_id":             "100",
+			"node_id":                "node-100",
+		},
+		config: map[string]cty.Value{
+			"tag_name":               cty.StringVal("v1.0.0"),
+			"target_commitish":       cty.StringVal("main"),
+			"name":                   cty.StringVal("My Release"),
+			"draft":                  cty.False,
+			"prerelease":             cty.False,
+			"generate_release_notes": cty.False,
+		},
+		computed: []string{"release_id", "node_id", "created_at", "published_at", "url", "html_url", "assets_url", "upload_url", "zipball_url", "tarball_url"},
+		id: func(_ string, moved bool) string {
+			if moved {
+				return "200"
+			}
+			return "100"
+		},
+		update: func(repo string) []*mockResponse {
+			return []*mockResponse{{ExpectedUri: "/repos/owner/" + repo + "/releases/100", ExpectedMethod: "PATCH", StatusCode: http.StatusOK, ResponseBody: `{"id": 100, "node_id": "node-100-updated"}`}}
+		},
+		create: func(repo string, status int, errBody string) []*mockResponse {
+			body := errBody
+			if status >= 200 && status < 300 {
+				body = `{"id": 200, "node_id": "node-200"}`
+			}
+			return []*mockResponse{{ExpectedUri: "/repos/owner/" + repo + "/releases", ExpectedMethod: "POST", CheckBody: checkCreate, StatusCode: status, ResponseBody: body}}
+		},
+		read: func(string) []*mockResponse { return nil },
+		remove: func(repo string, status int, errBody string) []*mockResponse {
+			return []*mockResponse{{ExpectedUri: "/repos/owner/" + repo + "/releases/100", ExpectedMethod: "DELETE", StatusCode: status, ResponseBody: errorBodyFor(status, errBody)}}
+		},
+		afterUpdate: map[string]string{"node_id": "node-100-updated"},
+		afterMove:   map[string]string{"node_id": "node-200", "release_id": "200"},
+	}
+}
+
 // repositoryMoveTestResources lists every resource that uses
 // diffRepositoryMove.
 var repositoryMoveTestResources = []repositoryMoveTestResource{
@@ -325,6 +390,7 @@ var repositoryMoveTestResources = []repositoryMoveTestResource{
 		func(repo string) string { return repo + ":prod:TEST" }),
 	secretMoveTestResource("github_dependabot_secret", resourceGithubDependabotSecret, "/dependabot/secrets", nil, nil,
 		func(repo string) string { return repo + ":TEST" }),
+	releaseMoveTestResource(),
 }
 
 // stateIn returns the prior state of rt in "old-repo" with the given
