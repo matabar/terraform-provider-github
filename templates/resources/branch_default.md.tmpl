@@ -10,6 +10,8 @@ description: |-
 
 ~> This resource is incompatible with the `default_branch` option of the [`github_repository`](./repository) resource. Using both will result in plans always showing a diff.
 
+~> Changing `repository` to another repository moves the setting: the update sets the default branch on the new repository (renaming its default branch if `rename` is `true`), and the old repository keeps its default branch, as it does when this resource is destroyed. A renamed repository updates the resource in place. A rename or a move changes the resource `id`, which the plan still shows with its old value, so reference `repository` rather than `id` from other resources.
+
 {{ if .HasExamples -}}
 ## Example Usage
 
