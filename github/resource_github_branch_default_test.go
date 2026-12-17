@@ -154,6 +154,42 @@ resource "github_branch_default" "test" {
 		})
 	})
 
+	t.Run("moves_to_changed_repo", func(t *testing.T) {
+		t.Parallel()
+
+		repo := mustCreateTestRepository(t)
+		repo2 := mustCreateTestRepository(t)
+		branch := mustCreateTestRepositoryBranch(t, repo2)
+
+		config := `
+resource "github_branch_default" "test" {
+  repository = "%s"
+  branch     = "%s"
+}
+`
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: fmt.Sprintf(config, repo.GetName(), repo.GetDefaultBranch()),
+				},
+				{
+					Config: fmt.Sprintf(config, repo2.GetName(), branch),
+					ConfigPlanChecks: resource.ConfigPlanChecks{
+						PreApply: []plancheck.PlanCheck{
+							plancheck.ExpectResourceAction("github_branch_default.test", plancheck.ResourceActionUpdate),
+						},
+					},
+					ConfigStateChecks: []statecheck.StateCheck{
+						statecheck.ExpectKnownValue("github_branch_default.test", tfjsonpath.New("repository_id"), knownvalue.Int64Exact(repo2.GetID())),
+						statecheck.ExpectKnownValue("github_branch_default.test", tfjsonpath.New("branch"), knownvalue.StringExact(branch)),
+					},
+				},
+			},
+		})
+	})
+
 	t.Run("updates_default_branch_with_rename_without_error", func(t *testing.T) {
 		t.Parallel()
 

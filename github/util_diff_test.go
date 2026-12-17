@@ -271,6 +271,24 @@ func checkSecretBody(key testSecretKey) func(body []byte) error {
 	}
 }
 
+// branchDefaultMoveSteps returns the step that sets the default branch of
+// repo to "main", which is both the update of a rename and the create of a
+// move. GitHub answers with the repository; the resource makes no read after
+// it.
+func branchDefaultMoveSteps(repo string, status int, errBody string) []*mockResponse {
+	body := errBody
+	if status >= 200 && status < 300 {
+		body = `{"id": 43, "name": "` + repo + `", "default_branch": "main"}`
+	}
+	return []*mockResponse{{
+		ExpectedUri:    "/repos/owner/" + repo,
+		ExpectedMethod: "PATCH",
+		ExpectedBody:   []byte(`{"default_branch":"main"}`),
+		StatusCode:     status,
+		ResponseBody:   body,
+	}}
+}
+
 // repositoryMoveTestResources lists every resource that uses
 // diffRepositoryMove.
 var repositoryMoveTestResources = []repositoryMoveTestResource{
@@ -317,6 +335,25 @@ var repositoryMoveTestResources = []repositoryMoveTestResource{
 		read:        actionsVariableMoveSteps("GET", "/environments/prod/variables/TEST", http.StatusOK, actionsVariableMoveBody),
 		remove:      actionsVariableRemoveSteps("/environments/prod/variables/TEST"),
 		afterUpdate: actionsVariableAfterMove,
+	},
+	{
+		name: "github_branch_default",
+		res:  resourceGithubBranchDefault,
+		state: map[string]string{
+			"branch": "main",
+			"rename": "false",
+		},
+		config: map[string]cty.Value{
+			"branch": cty.StringVal("main"),
+		},
+		id:     func(repo string, _ bool) string { return repo },
+		update: func(repo string) []*mockResponse { return branchDefaultMoveSteps(repo, http.StatusOK, "") },
+		create: branchDefaultMoveSteps,
+		// The update makes no read, and the old repository keeps its default
+		// branch, so a move deletes nothing from it.
+		read:        func(string) []*mockResponse { return nil },
+		remove:      func(string, int, string) []*mockResponse { return nil },
+		afterUpdate: map[string]string{"branch": "main"},
 	},
 	secretMoveTestResource("github_actions_secret", resourceGithubActionsSecret, "/actions/secrets", nil, nil,
 		func(repo string) string { return repo + ":TEST" }),
