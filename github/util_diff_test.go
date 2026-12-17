@@ -171,7 +171,7 @@ var (
 const secretMoveValue = "super_secret_value"
 
 // secretMoveBody is the secret the mock API returns after a rename or a move,
-// with the timestamps in secretAfterMove.
+// with the timestamps in secretAfterUpdate.
 const secretMoveBody = `{"name": "TEST", "created_at": "2026-02-01T00:00:00Z", "updated_at": "2026-02-01T00:00:00Z"}`
 
 // secretMoveState and secretMoveConfig are the prior state and configuration
@@ -192,7 +192,9 @@ var (
 	}
 )
 
-var secretAfterMove = map[string]string{
+// secretAfterUpdate holds the state attributes expected after a rename; a
+// move overrides key_id with the new repository's key.
+var secretAfterUpdate = map[string]string{
 	"key_id":            secretMoveOldKey.id,
 	"created_at":        "2026-02-01 00:00:00 +0000 UTC",
 	"updated_at":        "2026-02-01 00:00:00 +0000 UTC",
@@ -238,7 +240,7 @@ func secretMoveTestResource(name string, res func() *schema.Resource, path strin
 		remove: func(repo string, status int, errBody string) []*mockResponse {
 			return []*mockResponse{{ExpectedUri: "/repos/owner/" + repo + path + "/TEST", ExpectedMethod: "DELETE", StatusCode: status, ResponseBody: errorBodyFor(status, errBody)}}
 		},
-		afterUpdate: secretAfterMove,
+		afterUpdate: secretAfterUpdate,
 		afterMove:   map[string]string{"key_id": secretMoveNewKey.id},
 	}
 }
