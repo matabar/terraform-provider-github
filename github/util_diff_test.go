@@ -271,6 +271,16 @@ func checkSecretBody(key testSecretKey) func(body []byte) error {
 	}
 }
 
+// privateReportingSteps returns the request that enables private
+// vulnerability reporting in a repository, answered with status. GitHub
+// answers it with no body, so a failing create is not exercised for this
+// resource beyond its status.
+func privateReportingSteps(method string, status int) func(repo string) []*mockResponse {
+	return func(repo string) []*mockResponse {
+		return []*mockResponse{{ExpectedUri: "/repos/owner/" + repo + "/private-vulnerability-reporting", ExpectedMethod: method, StatusCode: status, ResponseBody: errorBodyFor(status, `{"message": "Already exists"}`)}}
+	}
+}
+
 // repositoryMoveTestResources lists every resource that uses
 // diffRepositoryMove.
 var repositoryMoveTestResources = []repositoryMoveTestResource{
@@ -325,6 +335,29 @@ var repositoryMoveTestResources = []repositoryMoveTestResource{
 		func(repo string) string { return repo + ":prod:TEST" }),
 	secretMoveTestResource("github_dependabot_secret", resourceGithubDependabotSecret, "/dependabot/secrets", nil, nil,
 		func(repo string) string { return repo + ":TEST" }),
+	{
+		name:  "github_repository_private_vulnerability_reporting",
+		res:   resourceGithubRepositoryPrivateVulnerabilityReporting,
+		state: map[string]string{"enabled": "true"},
+		config: map[string]cty.Value{
+			"enabled": cty.True,
+		},
+		// The ID is the ID of the repository.
+		id: func(repo string, moved bool) string {
+			if moved {
+				return "43"
+			}
+			return "42"
+		},
+		update: privateReportingSteps("PUT", http.StatusNoContent),
+		create: func(repo string, status int, errBody string) []*mockResponse {
+			return privateReportingSteps("PUT", status)(repo)
+		},
+		read: func(string) []*mockResponse { return nil },
+		remove: func(repo string, status int, errBody string) []*mockResponse {
+			return []*mockResponse{{ExpectedUri: "/repos/owner/" + repo + "/private-vulnerability-reporting", ExpectedMethod: "DELETE", StatusCode: status, ResponseBody: errorBodyFor(status, errBody)}}
+		},
+	},
 }
 
 // stateIn returns the prior state of rt in "old-repo" with the given
