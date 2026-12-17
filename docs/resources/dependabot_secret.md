@@ -11,6 +11,8 @@ Resource to manage a GitHub Dependabot secret for a repository.
 
 -> You must have write access to a repository to use this resource.
 
+~> Changing `repository` to another repository moves the secret in place: the update encrypts the value with the new repository's Dependabot public key, creates the secret there and then deletes it from the old one. If the old repository is already deleted or archived, nothing is deleted from it. A `value_encrypted` or `encrypted_value` was encrypted with the old repository's public key, so change it in the same apply to a value encrypted with the new repository's key, with that key's `key_id`. A renamed repository updates the secret in place. A rename or a move changes the resource `id`, which the plan still shows with its old value, so reference `repository` and `secret_name` rather than `id` from other resources.
+
 Secret values are encrypted using the [Go '/crypto/box' module](https://godoc.org/golang.org/x/crypto/nacl/box) which is interoperable with [libsodium](https://libsodium.gitbook.io/doc/). Libsodium is used by GitHub to decrypt secret values.
 
 For the purposes of security, the contents of the `value` field have been marked as `sensitive` to Terraform, but it is important to note that **this does not hide it from state files**. You should treat state as sensitive always. It is also advised that you do not store plaintext values in your code but rather populate the `value_encrypted` using fields from a resource, data source or variable as, while encrypted in state, these will be easily accessible in your code. See below for an example of this abstraction.
