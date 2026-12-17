@@ -16,69 +16,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
-// diffRepository checks if the repository has changed and forces a new resource if the repository ID does not match.
-// The resource must have both "repository" and "repository_id" attributes.
-func diffRepository(ctx context.Context, diff *schema.ResourceDiff, m any) error {
-	if len(diff.Id()) == 0 {
-		return nil
-	}
-
-	ctx = tflog.SetField(ctx, "id", diff.Id())
-
-	if diff.HasChange("repository") {
-		meta, _ := m.(*Owner)
-		client := meta.v3client
-		owner := meta.name
-
-		var repoName string
-		old, n := diff.GetChange("repository")
-		if v, ok := n.(string); ok {
-			repoName = v
-		} else {
-			return fmt.Errorf("repository is not a string")
-		}
-
-		var repoID int
-		if o, ok := diff.GetOk("repository_id"); ok {
-			if v, ok := o.(int); ok {
-				repoID = v
-			} else {
-				return fmt.Errorf("repository_id is not an int")
-			}
-		} else {
-			tflog.Info(ctx, "No repository_id in schema, cannot verify if repository change is a rename or a new repository. Forcing new resource.", map[string]any{
-				"old_repository": old,
-				"new_repository": repoName,
-			})
-			return diff.ForceNew("repository")
-		}
-
-		repo, _, err := client.Repositories.Get(ctx, owner, repoName)
-		if err != nil {
-			if ghErr, ok := errors.AsType[*github.ErrorResponse](err); ok && ghErr.Response.StatusCode == http.StatusNotFound {
-				tflog.Info(ctx, "Repository not found, assuming it was deleted and will be recreated. Forcing new resource.", map[string]any{"repository": repoName})
-				return nil
-			}
-
-			return err
-		}
-
-		tflog.Debug(ctx, "Repository found when checking repository change.", map[string]any{"repository": repoName})
-
-		if repoID != int(repo.GetID()) {
-			tflog.Info(ctx, "Repository ID changed, forcing new resource.", map[string]any{
-				"old_repository":    old,
-				"old_repository_id": repoID,
-				"new_repository":    repoName,
-				"new_repository_id": repo.GetID(),
-			})
-			return diff.ForceNew("repository")
-		}
-	}
-
-	return nil
-}
-
 // diffRepositoryMove returns a CustomizeDiffFunc for a resource whose Update moves it to another repository when its
 // repository argument names another repository, so a change of repository never replaces the resource. The resource
 // must have both "repository" and "repository_id" attributes, and its Update must use resolveRepositoryChange.
