@@ -169,8 +169,8 @@ func resourceGithubRepositoryFileOptions(d *schema.ResourceData) *github.Reposit
 }
 
 func resourceGithubRepositoryFileCreate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
-	repo := d.Get("repository").(string)
-	file := d.Get("file").(string)
+	repo, _ := d.Get("repository").(string)
+	file, _ := d.Get("file").(string)
 
 	create, branch, repoInfo, err := resourceGithubRepositoryFileCommit(ctx, d, meta, repo)
 	if err != nil {
@@ -384,7 +384,7 @@ func resourceGithubRepositoryFileRead(ctx context.Context, d *schema.ResourceDat
 }
 
 func resourceGithubRepositoryFileUpdate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
-	m := meta.(*Owner)
+	m, _ := meta.(*Owner)
 	client := m.v3client
 	owner := m.name
 
@@ -425,10 +425,11 @@ func resourceGithubRepositoryFileUpdate(ctx context.Context, d *schema.ResourceD
 		remove := func(ctx context.Context, repo, _ string) error {
 			opts := resourceGithubRepositoryFileOptions(d)
 			opts.Message = new(fmt.Sprintf("Delete %s", file))
-			if message, ok := d.GetOk("commit_message"); ok {
-				opts.Message = new(message.(string))
+			if message, _ := d.Get("commit_message").(string); message != "" {
+				opts.Message = new(message)
 			}
-			opts.SHA = new(oldSHA.(string))
+			priorSHA, _ := oldSHA.(string)
+			opts.SHA = new(priorSHA)
 			opts.Branch = new(branch)
 
 			_, _, err := client.Repositories.DeleteFile(ctx, owner, repo, file, opts)
