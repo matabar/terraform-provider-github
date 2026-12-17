@@ -10,6 +10,8 @@ description: |-
 {{ .Description | trimspace }}
 For more information, see the [GitHub API documentation](https://docs.github.com/rest/metadata/custom-properties#create-or-update-repository-custom-property).
 
+~> Changing `repository` to another repository moves the property value in place: the update sets the value on the new repository and then clears it on the old one. If the old repository is already deleted or archived, nothing is cleared there. A renamed repository updates the resource in place. A rename or a move changes the resource `id`, which the plan still shows with its old value, so reference `repository` and `property_name` rather than `id` from other resources.
+
 {{ if .HasExamples -}}
 ## Example Usage
 
