@@ -24,7 +24,11 @@ func resourceGithubRelease() *schema.Resource {
 			StateContext: resourceGithubReleaseImport,
 		},
 
-		CustomizeDiff: customdiff.All(diffRepository, diffETag),
+		CustomizeDiff: customdiff.All(
+			// A move creates the release again in the new repository, so everything the API returns for it is computed again.
+			diffRepositoryMove("release_id", "node_id", "created_at", "published_at", "url", "html_url", "assets_url", "upload_url", "zipball_url", "tarball_url"),
+			diffETag,
+		),
 
 		SchemaVersion: 1,
 		StateUpgraders: []schema.StateUpgrader{
@@ -153,12 +157,8 @@ func resourceGithubRelease() *schema.Resource {
 	}
 }
 
-func resourceGithubReleaseCreate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
-	meta, _ := m.(*Owner)
-	client := meta.v3client
-	owner := meta.name
-
-	repoName, _ := d.Get("repository").(string)
+// releaseCreateRequest returns the request that creates the release d describes.
+func releaseCreateRequest(d *schema.ResourceData) github.CreateReleaseRequest {
 	tagName, _ := d.Get("tag_name").(string)
 	targetCommitish, _ := d.Get("target_commitish").(string)
 	draft, _ := d.Get("draft").(bool)
@@ -187,6 +187,19 @@ func resourceGithubReleaseCreate(ctx context.Context, d *schema.ResourceData, m 
 		s, _ := v.(string)
 		req.DiscussionCategoryName = new(s)
 	}
+
+	return req
+}
+
+func resourceGithubReleaseCreate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
+	meta, _ := m.(*Owner)
+	client := meta.v3client
+	owner := meta.name
+
+	repoName, _ := d.Get("repository").(string)
+	req := releaseCreateRequest(d)
+	tagName := req.TagName
+	targetCommitish := req.GetTargetCommitish()
 
 	tflog.Debug(ctx, "Creating release.", map[string]any{"target_commitish": targetCommitish, "release_tag": tagName, "repository": repoName, "owner": owner})
 
@@ -279,6 +292,48 @@ func resourceGithubReleaseUpdate(ctx context.Context, d *schema.ResourceData, m 
 	releaseID, err := strconv.ParseInt(d.Id(), 10, 64)
 	if err != nil {
 		return diag.FromErr(fmt.Errorf("unable to convert release id %s to int64: %w", d.Id(), err))
+	}
+
+	change, err := resolveRepositoryChange(ctx, d, meta)
+	if err != nil {
+		return diag.FromErr(err)
+	}
+
+	if change.moved {
+		// The release is created in the new repository first, so a failure never loses it. Its ID, node ID, URLs and
+		// timestamps are the new release's. Assets uploaded to the old release are not moved: this resource does not
+		// manage them.
+		create := func(ctx context.Context, repo string) (string, error) {
+			tflog.Debug(ctx, "Creating release in the new repository.", map[string]any{"repository": repo, "owner": owner})
+
+			release, _, err := client.Repositories.CreateRelease(ctx, owner, repo, releaseCreateRequest(d))
+			if err != nil {
+				return "", err
+			}
+
+			if err := d.Set("release_id", release.GetID()); err != nil {
+				return "", err
+			}
+			if err := repositoryReleaseToComputedResourceData(d, release); err != nil {
+				return "", err
+			}
+
+			return strconv.FormatInt(release.GetID(), 10), nil
+		}
+		remove := func(ctx context.Context, repo, oldID string) error {
+			oldReleaseID, err := strconv.ParseInt(oldID, 10, 64)
+			if err != nil {
+				return fmt.Errorf("unable to convert release id %s to int64: %w", oldID, err)
+			}
+
+			_, err = client.Repositories.DeleteRelease(ctx, owner, repo, oldReleaseID)
+			return err
+		}
+		if err := moveRepositoryResource(ctx, d, meta, change, create, remove); err != nil {
+			return diag.FromErr(err)
+		}
+
+		return nil
 	}
 
 	draft, _ := d.Get("draft").(bool)
