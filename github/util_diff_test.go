@@ -422,6 +422,7 @@ var repositoryMoveTestResources = []repositoryMoveTestResource{
 		func(repo string) string { return repo + ":prod:TEST" }),
 	secretMoveTestResource("github_dependabot_secret", resourceGithubDependabotSecret, "/dependabot/secrets", nil, nil,
 		func(repo string) string { return repo + ":TEST" }),
+	collaboratorsMoveTestResource(),
 	{
 		name:  "github_repository_private_vulnerability_reporting",
 		res:   resourceGithubRepositoryPrivateVulnerabilityReporting,
@@ -717,8 +718,11 @@ func TestDiffRepositoryMove(t *testing.T) {
 
 				for _, k := range append([]string{"repository_id"}, rt.computed...) {
 					got := false
-					if a, ok := diff.Attributes[k]; ok && a != nil {
-						got = a.NewComputed
+					// A computed map is planned on its element count.
+					for _, key := range []string{k, k + ".%"} {
+						if a, ok := diff.Attributes[key]; ok && a != nil {
+							got = a.NewComputed
+						}
 					}
 					if got != tc.wantComputed {
 						t.Errorf("%s NewComputed = %t, want %t", k, got, tc.wantComputed)
