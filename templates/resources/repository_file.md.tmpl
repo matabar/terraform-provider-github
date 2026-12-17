@@ -10,6 +10,8 @@ This resource allows you to create and manage files within a GitHub repository.
 
 ~> **Note:** When a repository is archived, Terraform will skip deletion of repository files to avoid API errors, as archived repositories are read-only. The files will be removed from Terraform state without attempting to delete them from GitHub.
 
+~> **Note:** Changing `repository` to another repository moves the file in place: the update commits the file to the new repository, on the same `branch` and with the configured commit settings, and then deletes it from the old repository. `sha`, `commit_sha` and `commit_message` (unless configured) are computed again from the new commit. If the old repository is already deleted or archived, nothing is deleted from it. The new repository needs the branch (an unset `branch` keeps the branch the file was in, so the new repository must have it) and must not already contain the file unless `overwrite_on_create` is set. A renamed repository only updates the state. A rename or a move changes the resource `id`, which the plan still shows with its old value, so reference `repository` and `file` rather than `id` from other resources.
+
 ## Example Usage
 
 ### Existing Branch
