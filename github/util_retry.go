@@ -12,10 +12,14 @@ import (
 )
 
 const (
-	defaultRetryDelay      = 1 * time.Second
 	defaultRetryMaxRetries = 5
 	defaultRetryTimeout    = 1 * time.Minute
 )
+
+// defaultRetryDelay is the wait before the first attempt when no [retryOptions] are given. It is a variable so that
+// TestMain can set it to zero for the mocked unit tests, which would otherwise wait a real second in every read that
+// follows a write. Nothing else assigns it.
+var defaultRetryDelay = 1 * time.Second
 
 // retryOptions defines the options for retrying a function call.
 type retryOptions struct {

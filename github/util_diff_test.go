@@ -271,6 +271,56 @@ func checkSecretBody(key testSecretKey) func(body []byte) error {
 	}
 }
 
+// environmentMoveBody is the environment the mock API returns after a
+// create or update of an environment.
+const environmentMoveBody = `{"name": "prod"}`
+
+// checkEnvironmentBody checks that a request that creates or updates an
+// environment sends the wait timer and the reviewers of the configuration, so
+// a move creates the environment in the new repository with its settings.
+func checkEnvironmentBody(body []byte) error {
+	var req struct {
+		WaitTimer *int `json:"wait_timer"`
+		Reviewers []struct {
+			Type string `json:"type"`
+			ID   int64  `json:"id"`
+		} `json:"reviewers"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		return err
+	}
+	if req.WaitTimer == nil || *req.WaitTimer != 30 {
+		return fmt.Errorf("wait_timer = %v, want 30", req.WaitTimer)
+	}
+	if len(req.Reviewers) != 1 || req.Reviewers[0].Type != "User" || req.Reviewers[0].ID != 7 {
+		return fmt.Errorf("reviewers = %v, want the user 7", req.Reviewers)
+	}
+	return nil
+}
+
+// environmentMoveSteps returns the step of one request to path in a
+// repository with the given method, answered with status. A request that
+// creates or updates the environment checks its body with
+// checkEnvironmentBody.
+func environmentMoveSteps(method, path string) func(repo string, status int, errBody string) []*mockResponse {
+	return func(repo string, status int, errBody string) []*mockResponse {
+		step := &mockResponse{ExpectedUri: "/repos/owner/" + repo + path, ExpectedMethod: method, StatusCode: status, ResponseBody: errorBodyFor(status, errBody)}
+		if method == "PUT" {
+			step.CheckBody = checkEnvironmentBody
+			if status >= 200 && status < 300 {
+				step.ResponseBody = environmentMoveBody
+			}
+		}
+		return []*mockResponse{step}
+	}
+}
+
+// policyMoveBody returns the deployment branch policy the mock API returns
+// with the given ID.
+func policyMoveBody(id int) string {
+	return fmt.Sprintf(`{"id": %d, "name": "main", "type": "branch"}`, id)
+}
+
 // repositoryMoveTestResources lists every resource that uses
 // diffRepositoryMove.
 var repositoryMoveTestResources = []repositoryMoveTestResource{
@@ -326,6 +376,75 @@ var repositoryMoveTestResources = []repositoryMoveTestResource{
 	secretMoveTestResource("github_dependabot_secret", resourceGithubDependabotSecret, "/dependabot/secrets", nil, nil,
 		func(repo string) string { return repo + ":TEST" }),
 	collaboratorsMoveTestResource(),
+	{
+		// The reviewers are in the configuration only: the state of a set
+		// is keyed by hashes the test does not need to reproduce, and a
+		// plan that adds them still sends them with the update.
+		name: "github_repository_environment",
+		res:  resourceGithubRepositoryEnvironment,
+		state: map[string]string{
+			"environment":       "prod",
+			"can_admins_bypass": "true",
+			"wait_timer":        "30",
+		},
+		config: map[string]cty.Value{
+			"environment": cty.StringVal("prod"),
+			"wait_timer":  cty.NumberIntVal(30),
+			"reviewers": cty.ListVal([]cty.Value{cty.ObjectVal(map[string]cty.Value{
+				"teams": cty.NullVal(cty.Set(cty.Number)),
+				"users": cty.SetVal([]cty.Value{cty.NumberIntVal(7)}),
+			})}),
+		},
+		computed: nil,
+		id:       func(repo string, _ bool) string { return repo + ":prod" },
+		update: func(repo string) []*mockResponse {
+			return environmentMoveSteps("PUT", "/environments/prod")(repo, http.StatusOK, "")
+		},
+		create: func(repo string, status int, errBody string) []*mockResponse {
+			return environmentMoveSteps("PUT", "/environments/prod")(repo, status, errBody)
+		},
+		read: func(string) []*mockResponse { return nil },
+		remove: func(repo string, status int, errBody string) []*mockResponse {
+			return environmentMoveSteps("DELETE", "/environments/prod")(repo, status, errBody)
+		},
+		afterUpdate: map[string]string{"wait_timer": "30"},
+	},
+	{
+		name: "github_repository_environment_deployment_policy",
+		res:  resourceGithubRepositoryEnvironmentDeploymentPolicy,
+		state: map[string]string{
+			"environment":    "prod",
+			"branch_pattern": "main",
+			"policy_id":      "5",
+		},
+		config: map[string]cty.Value{
+			"environment":    cty.StringVal("prod"),
+			"branch_pattern": cty.StringVal("main"),
+		},
+		computed: []string{"policy_id"},
+		id: func(repo string, moved bool) string {
+			if moved {
+				return repo + ":prod:77"
+			}
+			return repo + ":prod:5"
+		},
+		update: func(repo string) []*mockResponse {
+			return []*mockResponse{{ExpectedUri: "/repos/owner/" + repo + "/environments/prod/deployment-branch-policies/5", ExpectedMethod: "PUT", ExpectedBody: []byte(`{"name":"main"}`), StatusCode: http.StatusOK, ResponseBody: policyMoveBody(5)}}
+		},
+		create: func(repo string, status int, errBody string) []*mockResponse {
+			body := errBody
+			if status >= 200 && status < 300 {
+				body = policyMoveBody(77)
+			}
+			return []*mockResponse{{ExpectedUri: "/repos/owner/" + repo + "/environments/prod/deployment-branch-policies", ExpectedMethod: "POST", ExpectedBody: []byte(`{"name":"main","type":"branch"}`), StatusCode: status, ResponseBody: body}}
+		},
+		read: func(string) []*mockResponse { return nil },
+		remove: func(repo string, status int, errBody string) []*mockResponse {
+			return []*mockResponse{{ExpectedUri: "/repos/owner/" + repo + "/environments/prod/deployment-branch-policies/5", ExpectedMethod: "DELETE", StatusCode: status, ResponseBody: errorBodyFor(status, errBody)}}
+		},
+		afterUpdate: map[string]string{"policy_id": "5"},
+		afterMove:   map[string]string{"policy_id": "77"},
+	},
 	customPropertyMoveTestResource(),
 }
 
