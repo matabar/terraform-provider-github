@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -131,7 +132,9 @@ func resourceGithubRepositoryFile() *schema.Resource {
 				Deprecated:       "Use `github_branch` resource instead",
 			},
 		},
-		CustomizeDiff: diffRepository,
+		// sha, commit_sha and commit_message are computed again from the commit that adds the file to the new
+		// repository; ref and branch are unchanged, because the file keeps its branch.
+		CustomizeDiff: diffRepositoryMove("sha", "commit_sha", "commit_message"),
 	}
 }
 
@@ -166,78 +169,10 @@ func resourceGithubRepositoryFileOptions(d *schema.ResourceData) *github.Reposit
 }
 
 func resourceGithubRepositoryFileCreate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
-	client := meta.(*Owner).v3client
-	owner := meta.(*Owner).name
-
 	repo := d.Get("repository").(string)
 	file := d.Get("file").(string)
 
-	ctx = tflog.SetField(ctx, "repository", repo)
-	ctx = tflog.SetField(ctx, "file", file)
-	ctx = tflog.SetField(ctx, "owner", owner)
-
-	checkOpt := github.RepositoryContentGetOptions{}
-
-	repoInfo, _, err := client.Repositories.Get(ctx, owner, repo)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	var branch string
-
-	if branchFieldVal, ok := d.GetOk("branch"); ok {
-		branch = branchFieldVal.(string)
-		tflog.Debug(ctx, "Using explicitly set branch", map[string]any{
-			"branch": branch,
-		})
-		if err := checkRepositoryBranchExists(ctx, client, owner, repo, branch); err != nil {
-			if d.Get("autocreate_branch").(bool) {
-				if err := resourceGithubRepositoryFileCreateBranch(ctx, d, meta); err != nil {
-					return diag.FromErr(err)
-				}
-			} else {
-				return diag.FromErr(err)
-			}
-		}
-	} else {
-		branch = repoInfo.GetDefaultBranch()
-	}
-
-	checkOpt.Ref = branch
-
-	opts := resourceGithubRepositoryFileOptions(d)
-
-	if opts.Message == nil {
-		opts.Message = new(fmt.Sprintf("Add %s", file))
-	}
-
-	tflog.Debug(ctx, "Checking if overwriting a repository file")
-	fileContent, _, resp, err := client.Repositories.GetContents(ctx, owner, repo, file, &checkOpt)
-	if err != nil {
-		if resp != nil {
-			if resp.StatusCode != http.StatusNotFound {
-				// 404 is a valid response if the file does not exist
-				return diag.FromErr(err)
-			}
-		} else {
-			// Response should be non-nil
-			return diag.FromErr(err)
-		}
-	}
-
-	if fileContent != nil {
-		if d.Get("overwrite_on_create").(bool) {
-			// Overwrite existing file if requested by configuring the options for
-			// `client.Repositories.CreateFile` to match the existing file's SHA
-			opts.SHA = fileContent.SHA
-		} else {
-			// Error if overwriting a file is not requested
-			return diag.Errorf("refusing to overwrite existing file: configure `overwrite_on_create` to `true` to override")
-		}
-	}
-
-	tflog.Debug(ctx, "Creating or overwriting a repository file")
-	// Create a new or overwritten file
-	create, _, err := client.Repositories.CreateFile(ctx, owner, repo, file, opts)
+	create, branch, repoInfo, err := resourceGithubRepositoryFileCommit(ctx, d, meta, repo)
 	if err != nil {
 		return diag.FromErr(err)
 	}
@@ -263,6 +198,91 @@ func resourceGithubRepositoryFileCreate(ctx context.Context, d *schema.ResourceD
 	}
 
 	return resourceGithubRepositoryFileRead(ctx, d, meta)
+}
+
+// resourceGithubRepositoryFileCommit commits the configured file to the configured branch of repo, with the configured
+// commit settings, creating the branch first when autocreate_branch is set. It refuses to overwrite a file that
+// already exists unless overwrite_on_create is set. It returns the commit, the branch and the repository. Create uses
+// it for the new repository, and Update uses it to move the file to another repository.
+func resourceGithubRepositoryFileCommit(ctx context.Context, d *schema.ResourceData, meta any, repo string) (*github.RepositoryContentResponse, string, *github.Repository, error) {
+	client := meta.(*Owner).v3client
+	owner := meta.(*Owner).name
+
+	file := d.Get("file").(string)
+
+	ctx = tflog.SetField(ctx, "repository", repo)
+	ctx = tflog.SetField(ctx, "file", file)
+	ctx = tflog.SetField(ctx, "owner", owner)
+
+	checkOpt := github.RepositoryContentGetOptions{}
+
+	repoInfo, _, err := client.Repositories.Get(ctx, owner, repo)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	var branch string
+
+	if branchFieldVal, ok := d.GetOk("branch"); ok {
+		branch = branchFieldVal.(string)
+		tflog.Debug(ctx, "Using explicitly set branch", map[string]any{
+			"branch": branch,
+		})
+		if err := checkRepositoryBranchExists(ctx, client, owner, repo, branch); err != nil {
+			if d.Get("autocreate_branch").(bool) {
+				if err := resourceGithubRepositoryFileCreateBranch(ctx, d, meta); err != nil {
+					return nil, "", nil, err
+				}
+			} else {
+				return nil, "", nil, err
+			}
+		}
+	} else {
+		branch = repoInfo.GetDefaultBranch()
+	}
+
+	checkOpt.Ref = branch
+
+	opts := resourceGithubRepositoryFileOptions(d)
+	// The blob SHA of a file in another repository (a move) never applies to the new file.
+	opts.SHA = nil
+
+	if opts.Message == nil {
+		opts.Message = new(fmt.Sprintf("Add %s", file))
+	}
+
+	tflog.Debug(ctx, "Checking if overwriting a repository file")
+	fileContent, _, resp, err := client.Repositories.GetContents(ctx, owner, repo, file, &checkOpt)
+	if err != nil {
+		if resp != nil {
+			if resp.StatusCode != http.StatusNotFound {
+				// 404 is a valid response if the file does not exist
+				return nil, "", nil, err
+			}
+		} else {
+			// Response should be non-nil
+			return nil, "", nil, err
+		}
+	}
+
+	if fileContent != nil {
+		if d.Get("overwrite_on_create").(bool) {
+			// Overwrite existing file if requested by configuring the options for
+			// `client.Repositories.CreateFile` to match the existing file's SHA
+			opts.SHA = fileContent.SHA
+		} else {
+			// Error if overwriting a file is not requested
+			return nil, "", nil, errors.New("refusing to overwrite existing file: configure `overwrite_on_create` to `true` to override")
+		}
+	}
+
+	tflog.Debug(ctx, "Creating or overwriting a repository file")
+	// Create a new or overwritten file
+	create, _, err := client.Repositories.CreateFile(ctx, owner, repo, file, opts)
+	if err != nil {
+		return nil, "", nil, err
+	}
+
+	return create, branch, repoInfo, nil
 }
 
 func resourceGithubRepositoryFileRead(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
@@ -364,8 +384,9 @@ func resourceGithubRepositoryFileRead(ctx context.Context, d *schema.ResourceDat
 }
 
 func resourceGithubRepositoryFileUpdate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
-	client := meta.(*Owner).v3client
-	owner := meta.(*Owner).name
+	m := meta.(*Owner)
+	client := m.v3client
+	owner := m.name
 
 	repo := d.Get("repository").(string)
 	file := d.Get("file").(string)
@@ -376,30 +397,91 @@ func resourceGithubRepositoryFileUpdate(ctx context.Context, d *schema.ResourceD
 	ctx = tflog.SetField(ctx, "owner", owner)
 	ctx = tflog.SetField(ctx, "branch", branch)
 
-	opts := resourceGithubRepositoryFileOptions(d)
-
-	if *opts.Message == fmt.Sprintf("Add %s", file) {
-		opts.Message = new(fmt.Sprintf("Update %s", file))
-	}
-
-	update, _, err := client.Repositories.UpdateFile(ctx, owner, repo, file, opts)
+	change, err := resolveRepositoryChange(ctx, d, m)
 	if err != nil {
 		return diag.FromErr(err)
 	}
 
-	if err = d.Set("commit_sha", update.GetSHA()); err != nil {
+	newResourceID, err := buildID(repo, escapeIDPart(file), branch)
+	if err != nil {
 		return diag.FromErr(err)
 	}
 
-	if d.HasChanges("repository", "file", "branch") {
-		newResourceID, err := buildID(repo, escapeIDPart(file), branch)
+	switch {
+	case change.moved:
+		// Commit the file to the new repository first and then delete it from the old one, so a failure never
+		// loses it. The blob SHA that the old repository's delete needs is the one in the prior state.
+		oldSHA, _ := d.GetChange("sha")
+		create := func(ctx context.Context, repo string) (string, error) {
+			commit, _, _, err := resourceGithubRepositoryFileCommit(ctx, d, meta, repo)
+			if err != nil {
+				return "", err
+			}
+			if err := d.Set("commit_sha", commit.GetSHA()); err != nil {
+				return "", err
+			}
+			return newResourceID, nil
+		}
+		remove := func(ctx context.Context, repo, _ string) error {
+			opts := resourceGithubRepositoryFileOptions(d)
+			opts.Message = new(fmt.Sprintf("Delete %s", file))
+			if message, ok := d.GetOk("commit_message"); ok {
+				opts.Message = new(message.(string))
+			}
+			opts.SHA = new(oldSHA.(string))
+			opts.Branch = new(branch)
+
+			_, _, err := client.Repositories.DeleteFile(ctx, owner, repo, file, opts)
+			return err
+		}
+		if err := moveRepositoryResource(ctx, d, m, change, create, remove); err != nil {
+			return diag.FromErr(err)
+		}
+	case resourceGithubRepositoryFileChanged(d):
+		opts := resourceGithubRepositoryFileOptions(d)
+
+		if opts.Message == nil || *opts.Message == fmt.Sprintf("Add %s", file) {
+			opts.Message = new(fmt.Sprintf("Update %s", file))
+		}
+
+		update, _, err := client.Repositories.UpdateFile(ctx, owner, repo, file, opts)
 		if err != nil {
 			return diag.FromErr(err)
 		}
-		d.SetId(newResourceID)
+
+		if err = d.Set("commit_sha", update.GetSHA()); err != nil {
+			return diag.FromErr(err)
+		}
+	default:
+		// A rename leaves the file as it is. The plan may have marked commit_sha unknown, so keep the one in the prior
+		// state for Read to look up the commit, instead of listing the commits of the file.
+		oldCommitSHA, _ := d.GetChange("commit_sha")
+		if err := d.Set("commit_sha", oldCommitSHA); err != nil {
+			return diag.FromErr(err)
+		}
 	}
 
+	// A rename only changes the ID and the repository name in the state; Read below refreshes the rest.
+	d.SetId(newResourceID)
+
 	return resourceGithubRepositoryFileRead(ctx, d, meta)
+}
+
+// resourceGithubRepositoryFileChanged reports whether an update changes the file or its commit settings, so it needs
+// a commit. A change of repository alone (a rename) does not, even though the plan can mark sha, commit_sha and
+// commit_message unknown for it, because they are computed again from the commit that adds the file to a new
+// repository; a commit_message that the configuration sets and that changed does.
+func resourceGithubRepositoryFileChanged(d *schema.ResourceData) bool {
+	if d.HasChangesExcept("repository", "repository_id", "sha", "commit_sha", "commit_message") {
+		return true
+	}
+
+	rawConfig := d.GetRawConfig()
+	if rawConfig.IsNull() || !rawConfig.Type().HasAttribute("commit_message") || rawConfig.GetAttr("commit_message").IsNull() {
+		return false
+	}
+
+	return d.HasChange("commit_message")
 }
 
 func resourceGithubRepositoryFileDelete(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {

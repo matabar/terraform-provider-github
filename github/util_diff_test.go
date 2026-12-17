@@ -325,6 +325,111 @@ var repositoryMoveTestResources = []repositoryMoveTestResource{
 		func(repo string) string { return repo + ":prod:TEST" }),
 	secretMoveTestResource("github_dependabot_secret", resourceGithubDependabotSecret, "/dependabot/secrets", nil, nil,
 		func(repo string) string { return repo + ":TEST" }),
+	repositoryFileMoveTestResource(),
+}
+
+// The file in the mock API of github_repository_file: its content, the blob
+// SHA in the prior state and after a move, and the commits.
+const (
+	fileMoveContent = "my-content"
+	fileOldBlob     = "blob-1"
+	fileNewBlob     = "blob-2"
+	fileOldCommit   = "commit-1"
+	fileNewCommit   = "commit-2"
+)
+
+// fileMoveRead returns the GET of README.md on main in repo, which
+// answers with the file at blob, and the GET of the commit that follows it.
+func fileMoveRead(repo, blob, commit string) []*mockResponse {
+	file := fmt.Sprintf(`{"type": "file", "name": "README.md", "path": "README.md", "sha": %q, "encoding": "base64", "content": %q, "url": "https://api.github.com/repos/owner/%s/contents/README.md?ref=main"}`,
+		blob, base64.StdEncoding.EncodeToString([]byte(fileMoveContent)), repo)
+	commitBody := fmt.Sprintf(`{"sha": %q, "commit": {"message": "Add README.md", "committer": {"name": "GitHub", "email": "noreply@github.com"}}}`, commit)
+
+	return []*mockResponse{
+		{ExpectedUri: "/repos/owner/" + repo + "/contents/README.md?ref=main", ExpectedMethod: "GET", StatusCode: http.StatusOK, ResponseBody: file},
+		{ExpectedUri: "/repos/owner/" + repo + "/commits/" + commit, ExpectedMethod: "GET", StatusCode: http.StatusOK, ResponseBody: commitBody},
+	}
+}
+
+// checkFileBody returns a check that a request to commit the file sets
+// content, message and the branch main, and the blob SHA sha ("" for none).
+func checkFileBody(content, message, sha string) func(body []byte) error {
+	return func(body []byte) error {
+		var req github.RepositoryContentFileOptions
+		if err := json.Unmarshal(body, &req); err != nil {
+			return err
+		}
+		if got := string(req.Content); got != content && content != "" {
+			return fmt.Errorf("content = %q, want %q", got, content)
+		}
+		if got := req.GetMessage(); got != message {
+			return fmt.Errorf("message = %q, want %q", got, message)
+		}
+		if got := req.GetBranch(); got != "main" {
+			return fmt.Errorf("branch = %q, want main", got)
+		}
+		if got := req.GetSHA(); got != sha {
+			return fmt.Errorf("sha = %q, want %q", got, sha)
+		}
+		return nil
+	}
+}
+
+// repositoryFileMoveTestResource returns the entry of github_repository_file.
+// A rename only reads the file again; a move commits the file to the new
+// repository, on the same branch, and then deletes it from the old one with
+// the blob SHA of the prior state.
+func repositoryFileMoveTestResource() repositoryMoveTestResource {
+	return repositoryMoveTestResource{
+		name: "github_repository_file",
+		res:  resourceGithubRepositoryFile,
+		state: map[string]string{
+			"file":           "README.md",
+			"content":        fileMoveContent,
+			"branch":         "main",
+			"ref":            "main",
+			"sha":            fileOldBlob,
+			"commit_sha":     fileOldCommit,
+			"commit_message": "Add README.md",
+		},
+		config: map[string]cty.Value{
+			"file":    cty.StringVal("README.md"),
+			"content": cty.StringVal(fileMoveContent),
+			"branch":  cty.StringVal("main"),
+		},
+		computed: []string{"sha", "commit_sha", "commit_message"},
+		id:       func(repo string, _ bool) string { return repo + ":README.md:main" },
+		update:   func(repo string) []*mockResponse { return fileMoveRead(repo, fileOldBlob, fileOldCommit) },
+		create: func(repo string, status int, errBody string) []*mockResponse {
+			created := fmt.Sprintf(`{"content": {"sha": %q}, "commit": {"sha": %q}}`, fileNewBlob, fileNewCommit)
+			body := errBody
+			if status >= 200 && status < 300 {
+				body = created
+			}
+			return []*mockResponse{
+				{ExpectedUri: "/repos/owner/" + repo, ExpectedMethod: "GET", StatusCode: http.StatusOK, ResponseBody: `{"id": 43, "name": "` + repo + `", "default_branch": "main"}`},
+				{ExpectedUri: "/repos/owner/" + repo + "/branches/main", ExpectedMethod: "GET", StatusCode: http.StatusOK, ResponseBody: `{"name": "main"}`},
+				{ExpectedUri: "/repos/owner/" + repo + "/contents/README.md?ref=main", ExpectedMethod: "GET", StatusCode: http.StatusNotFound, ResponseBody: `{"message": "Not Found"}`},
+				{ExpectedUri: "/repos/owner/" + repo + "/contents/README.md", ExpectedMethod: "PUT", CheckBody: checkFileBody(fileMoveContent, "Add README.md", ""), StatusCode: status, ResponseBody: body},
+			}
+		},
+		read: func(repo string) []*mockResponse { return fileMoveRead(repo, fileNewBlob, fileNewCommit) },
+		remove: func(repo string, status int, errBody string) []*mockResponse {
+			body := errBody
+			if status >= 200 && status < 300 {
+				body = `{"commit": {"sha": "commit-3"}}`
+			}
+			return []*mockResponse{{ExpectedUri: "/repos/owner/" + repo + "/contents/README.md", ExpectedMethod: "DELETE", CheckBody: checkFileBody("", "Delete README.md", fileOldBlob), StatusCode: status, ResponseBody: body}}
+		},
+		afterUpdate: map[string]string{
+			"content":        fileMoveContent,
+			"ref":            "main",
+			"sha":            fileOldBlob,
+			"commit_sha":     fileOldCommit,
+			"commit_message": "Add README.md",
+		},
+		afterMove: map[string]string{"sha": fileNewBlob, "commit_sha": fileNewCommit},
+	}
 }
 
 // stateIn returns the prior state of rt in "old-repo" with the given
@@ -528,5 +633,72 @@ func TestDiffRepositoryMoveKeepsConfiguredKeyID(t *testing.T) {
 	}
 	if v := got.Attributes["repository_id"]; v != "43" {
 		t.Errorf("repository_id = %q, want %q", v, "43")
+	}
+}
+
+// TestRepositoryFileMoveCommitSettings checks that moving a file commits it to
+// the new repository with the configured commit message, author and email,
+// and that the delete from the old repository uses them too.
+func TestRepositoryFileMoveCommitSettings(t *testing.T) {
+	t.Parallel()
+
+	checkSettings := func(message, sha string) func(body []byte) error {
+		return func(body []byte) error {
+			var req github.RepositoryContentFileOptions
+			if err := json.Unmarshal(body, &req); err != nil {
+				return err
+			}
+			if got := req.GetMessage(); got != message {
+				return fmt.Errorf("message = %q, want %q", got, message)
+			}
+			if req.GetSHA() != sha {
+				return fmt.Errorf("sha = %q, want %q", req.GetSHA(), sha)
+			}
+			if req.GetBranch() != "main" {
+				return fmt.Errorf("branch = %q, want main", req.GetBranch())
+			}
+			if req.GetAuthor().GetName() != "Ann" || req.GetCommitter().GetEmail() != "ann@example.com" {
+				return fmt.Errorf("author = %v, committer = %v, want Ann <ann@example.com>", req.GetAuthor(), req.GetCommitter())
+			}
+			return nil
+		}
+	}
+
+	rt := repositoryFileMoveTestResource()
+	rt.state["commit_message"] = "custom message"
+	rt.state["commit_author"] = "Ann"
+	rt.state["commit_email"] = "ann@example.com"
+	rt.config["commit_message"] = cty.StringVal("custom message")
+	rt.config["commit_author"] = cty.StringVal("Ann")
+	rt.config["commit_email"] = cty.StringVal("ann@example.com")
+
+	responses := []*mockResponse{
+		{ExpectedUri: "/repos/owner/new-repo", ExpectedMethod: "GET", StatusCode: http.StatusOK, ResponseBody: `{"id": 43, "name": "new-repo"}`},
+		{ExpectedUri: "/repos/owner/new-repo", ExpectedMethod: "GET", StatusCode: http.StatusOK, ResponseBody: `{"id": 43, "name": "new-repo"}`},
+		{ExpectedUri: "/repos/owner/new-repo", ExpectedMethod: "GET", StatusCode: http.StatusOK, ResponseBody: `{"id": 43, "name": "new-repo"}`},
+		{ExpectedUri: "/repos/owner/new-repo/branches/main", ExpectedMethod: "GET", StatusCode: http.StatusOK, ResponseBody: `{"name": "main"}`},
+		{ExpectedUri: "/repos/owner/new-repo/contents/README.md?ref=main", ExpectedMethod: "GET", StatusCode: http.StatusNotFound, ResponseBody: `{"message": "Not Found"}`},
+		{ExpectedUri: "/repos/owner/new-repo/contents/README.md", ExpectedMethod: "PUT", CheckBody: checkSettings("custom message", ""), StatusCode: http.StatusCreated, ResponseBody: fmt.Sprintf(`{"commit": {"sha": %q}}`, fileNewCommit)},
+		{ExpectedUri: "/repos/owner/old-repo/contents/README.md", ExpectedMethod: "DELETE", CheckBody: checkSettings("custom message", fileOldBlob), StatusCode: http.StatusOK, ResponseBody: `{"commit": {"sha": "commit-3"}}`},
+	}
+	responses = append(responses, fileMoveRead("new-repo", fileNewBlob, fileNewCommit)...)
+
+	meta := newSequenceMockOwner(t, responses)
+	r := rt.res()
+	state, config := rt.planInputs(t, "42", cty.StringVal("new-repo"))
+
+	diff, err := r.SimpleDiff(t.Context(), state, config, meta)
+	if err != nil {
+		t.Fatalf("unexpected plan error: %v", err)
+	}
+	if a, ok := diff.Attributes["commit_message"]; ok && a != nil && a.NewComputed {
+		t.Error("commit_message NewComputed = true, want the configured value kept")
+	}
+	if a, ok := diff.Attributes["sha"]; !ok || a == nil || !a.NewComputed {
+		t.Error("sha NewComputed = false, want true")
+	}
+
+	if _, diags := r.Apply(t.Context(), state, diff, meta); diags.HasError() {
+		t.Fatalf("unexpected apply error: %v", diags)
 	}
 }
