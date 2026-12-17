@@ -444,6 +444,66 @@ var repositoryMoveTestResources = []repositoryMoveTestResource{
 		afterUpdate: map[string]string{"policy_id": "5"},
 		afterMove:   map[string]string{"policy_id": "77"},
 	},
+	customPropertyMoveTestResource(),
+}
+
+// customPropertyMoveTestResource returns the entry of
+// github_repository_custom_property, whose value is set and cleared with a
+// PATCH of the repository's property values: a rename and a move set
+// "my-value", and the delete from the old repository sets null, which
+// clears it. The resource reads nothing after an update.
+func customPropertyMoveTestResource() repositoryMoveTestResource {
+	patch := func(repo string, status int, errBody string, value any) []*mockResponse {
+		return []*mockResponse{{
+			ExpectedUri:    "/repos/owner/" + repo + "/properties/values",
+			ExpectedMethod: "PATCH",
+			CheckBody: func(body []byte) error {
+				var req struct {
+					Properties []struct {
+						PropertyName string `json:"property_name"`
+						Value        any    `json:"value"`
+					} `json:"properties"`
+				}
+				if err := json.Unmarshal(body, &req); err != nil {
+					return err
+				}
+				if len(req.Properties) != 1 || req.Properties[0].PropertyName != "test-property" || req.Properties[0].Value != value {
+					return fmt.Errorf("properties = %+v, want test-property = %v", req.Properties, value)
+				}
+				return nil
+			},
+			StatusCode:   status,
+			ResponseBody: errorBodyFor(status, errBody),
+		}}
+	}
+
+	return repositoryMoveTestResource{
+		name: "github_repository_custom_property",
+		res:  resourceGithubRepositoryCustomProperty,
+		state: map[string]string{
+			"property_name":    "test-property",
+			"property_type":    "string",
+			"property_value.#": "1",
+			fmt.Sprintf("property_value.%d", schema.HashString("my-value")): "my-value",
+		},
+		config: map[string]cty.Value{
+			"property_name":  cty.StringVal("test-property"),
+			"property_type":  cty.StringVal("string"),
+			"property_value": cty.SetVal([]cty.Value{cty.StringVal("my-value")}),
+		},
+		id: func(repo string, _ bool) string { return "owner:" + repo + ":test-property" },
+		update: func(repo string) []*mockResponse {
+			return patch(repo, http.StatusNoContent, "", "my-value")
+		},
+		create: func(repo string, status int, errBody string) []*mockResponse {
+			return patch(repo, status, errBody, "my-value")
+		},
+		read: func(string) []*mockResponse { return nil },
+		remove: func(repo string, status int, errBody string) []*mockResponse {
+			return patch(repo, status, errBody, nil)
+		},
+		afterUpdate: map[string]string{},
+	}
 }
 
 // stateIn returns the prior state of rt in "old-repo" with the given
