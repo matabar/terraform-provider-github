@@ -48,15 +48,50 @@ without triggering a destroy/recreate cycle:
 
 - Name the attribute `repository` (not `repo`, not `repository_name`).
 - Do **not** mark `repository` as `ForceNew`, even when the underlying
-  resource needs to be recreated on most changes. The rename handling
-  below decides when replacement is actually required.
+  object has to be created again in another repository. A `repository`
+  change never replaces the resource: the update below renames or moves
+  it.
 - Add a `Computed` attribute called `repository_id` that holds the
   GitHub repository's numeric ID.
-- Set `CustomizeDiff: diffRepository` on the resource (or include it via
-  `customdiff.All(...)` when multiple `CustomizeDiff` funcs are needed).
-  This compares the stored `repository_id` against the current ID for
-  the named repository and only forces replacement when the underlying
-  repository actually changed, not when it was merely renamed.
+- Set `CustomizeDiff: diffRepositoryMove(...)` on the resource (or
+  include it via `customdiff.All(...)` when multiple `CustomizeDiff` funcs
+  are needed), passing the computed attributes that change when the
+  object is created again in another repository (for example
+  `created_at`). It never forces a replacement for a `repository`
+  change: it plans an update and marks `repository_id` and those
+  attributes unknown, unless the new name already resolves to the stored
+  `repository_id` at plan time (a rename). A CustomizeDiff must give the
+  same action at plan and at apply, and a repository that cannot be read
+  at plan time (an unknown name, or one created in the same apply) can
+  exist with another ID by apply, so only an update is consistent.
+- In Update, call `resolveRepositoryChange`. A rename (same repository
+  ID) only updates state, including an ID that embeds the repository
+  name. A move (another ID) goes through `moveRepositoryResource`, which
+  creates the object in the new repository first and then deletes it from
+  the old one, ignoring not found and archived errors there, because the
+  old repository may be deleted or archived in the same apply. Its
+  `create` returns the new object's resource ID (which may come from the
+  create response), and its `remove` gets the resource ID from before the
+  move: delete the old object with that ID or with values read before the
+  call, never with the ID in `d`, which already names the new object. Both
+  are required; a resource with nothing to delete in the old repository
+  passes a `remove` that returns nil. A rename or a move changes an `id`
+  that embeds the repository name, and a move changes one that comes
+  from the create response, while the plan still shows its prior value
+  (the SDK only plans `id` unknown on create or replace). Terraform
+  accepts that from this legacy SDK provider, but a consumer of `id` from
+  a framework provider, such as `terraform_data`, fails the apply with an
+  inconsistent final plan. Say so in the resource's docs.
+- Unit test the plan for a rename, another repository, a repository not
+  found and an unknown name (all updates), and the Update calls and their
+  order against a mock API, by adding the resource to
+  `repositoryMoveTestResources` in `util_diff_test.go`. Each entry gives
+  the resource's own requests for the update of a rename, the create and
+  read of a move and the delete from the old repository, so the shared
+  cases in `TestDiffRepositoryMove` and `TestRepositoryMoveUpdate` run
+  against it; extend the entry's fields where a resource needs more.
+- `diffRepository`, which forces a replacement when the repository ID
+  differs, is being retired: do not use it on new resources.
 
 Flag any new resource that takes a repository as required input but is
 missing this pattern.

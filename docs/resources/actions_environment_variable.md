@@ -11,6 +11,8 @@ Resource to manage a GitHub Actions environment variable for a repository enviro
 
 -> You must have write access to a repository to use this resource.
 
+~> Changing `repository` to another repository moves the variable in place: the update creates it in the new repository and then deletes it from the old one. If the old repository is already deleted or archived, nothing is deleted from it. A renamed repository updates the variable in place. A rename or a move changes the resource `id`, which the plan still shows with its old value, so reference `repository`, `environment` and `variable_name` rather than `id` from other resources. The environment must already exist in the new repository.
+
 ## Example Usage
 
 ```terraform
