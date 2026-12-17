@@ -10,7 +10,9 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 )
 
@@ -239,6 +241,49 @@ resource "github_repository_environment" "test" {
 					Config: configUpdated,
 					ConfigStateChecks: []statecheck.StateCheck{
 						statecheck.ExpectKnownValue("github_repository_environment.test", tfjsonpath.New("reviewers"), knownvalue.ListSizeExact(1)),
+					},
+				},
+			},
+		})
+	})
+
+	t.Run("moves_to_changed_repo", func(t *testing.T) {
+		t.Parallel()
+
+		repo := mustCreateTestRepository(t)
+		repo2 := mustCreateTestRepository(t)
+
+		config := `
+resource "github_repository_environment" "test" {
+	repository  = "%s"
+	environment = "test"
+	wait_timer  = 5
+}
+`
+
+		resource.Test(t, resource.TestCase{
+			PreCheck:          func() { skipUnauthenticated(t) },
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: fmt.Sprintf(config, repo.GetName()),
+				},
+				{
+					Config: fmt.Sprintf(config, repo2.GetName()),
+					ConfigPlanChecks: resource.ConfigPlanChecks{
+						PreApply: []plancheck.PlanCheck{
+							plancheck.ExpectResourceAction("github_repository_environment.test", plancheck.ResourceActionUpdate),
+						},
+					},
+					ConfigStateChecks: []statecheck.StateCheck{
+						statecheck.ExpectKnownValue("github_repository_environment.test", tfjsonpath.New("repository_id"), knownvalue.Int64Exact(repo2.GetID())),
+						statecheck.ExpectKnownValue("github_repository_environment.test", tfjsonpath.New("wait_timer"), knownvalue.Int64Exact(5)),
+					},
+					Check: func(*terraform.State) error {
+						if _, _, err := testAccConf.meta.v3client.Repositories.GetEnvironment(t.Context(), testAccConf.meta.name, repo.GetName(), "test"); err == nil {
+							return fmt.Errorf("environment %q still exists in the old repository %q", "test", repo.GetName())
+						}
+						return nil
 					},
 				},
 			},

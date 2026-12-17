@@ -11,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 )
 
@@ -331,6 +332,58 @@ resource "github_repository_environment_deployment_policy" "test" {
 					},
 					ConfigStateChecks: []statecheck.StateCheck{
 						comparePolicyIDChanages.AddStateValue("github_repository_environment_deployment_policy.test", tfjsonpath.New("policy_id")),
+					},
+				},
+			},
+		})
+	})
+
+	t.Run("moves_to_changed_repo", func(t *testing.T) {
+		t.Parallel()
+
+		repo := mustCreateTestRepository(t)
+		repo2 := mustCreateTestRepository(t)
+
+		config := `
+resource "github_repository_environment" "test" {
+	repository  = "%[1]s"
+	environment = "test"
+	deployment_branch_policy {
+		protected_branches     = false
+		custom_branch_policies = true
+	}
+}
+
+resource "github_repository_environment_deployment_policy" "test" {
+	repository     = github_repository_environment.test.repository
+	environment    = github_repository_environment.test.environment
+	branch_pattern = "releases/*"
+}
+`
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: fmt.Sprintf(config, repo.GetName()),
+				},
+				{
+					Config: fmt.Sprintf(config, repo2.GetName()),
+					ConfigPlanChecks: resource.ConfigPlanChecks{
+						PreApply: []plancheck.PlanCheck{
+							plancheck.ExpectResourceAction("github_repository_environment_deployment_policy.test", plancheck.ResourceActionUpdate),
+						},
+					},
+					ConfigStateChecks: []statecheck.StateCheck{
+						statecheck.ExpectKnownValue("github_repository_environment_deployment_policy.test", tfjsonpath.New("repository_id"), knownvalue.Int64Exact(repo2.GetID())),
+						statecheck.ExpectKnownValue("github_repository_environment_deployment_policy.test", tfjsonpath.New("policy_id"), knownvalue.NotNull()),
+					},
+					Check: func(*terraform.State) error {
+						// The environment moved too, so nothing is left in the old repository.
+						if _, _, err := testAccConf.meta.v3client.Repositories.GetEnvironment(t.Context(), testAccConf.meta.name, repo.GetName(), "test"); err == nil {
+							return fmt.Errorf("environment %q still exists in the old repository %q", "test", repo.GetName())
+						}
+						return nil
 					},
 				},
 			},
