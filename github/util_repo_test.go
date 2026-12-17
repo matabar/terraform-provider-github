@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -18,9 +19,9 @@ import (
 // newSequenceMockOwner returns an Owner named "owner" whose client talks to a
 // mock API that expects exactly the requests in responses, in that order, and
 // answers each with its response. It checks the method and the URI of each
-// request, and its body and headers where ExpectedBody and ExpectedHeaders
-// are set. A request out of order, or a response left unused when the test
-// ends, fails the test.
+// request, and its body and headers where ExpectedBody, CheckBody and
+// ExpectedHeaders are set. A request out of order, or a response left unused
+// when the test ends, fails the test.
 func newSequenceMockOwner(t *testing.T, responses []*mockResponse) *Owner {
 	t.Helper()
 
@@ -57,6 +58,13 @@ func newSequenceMockOwner(t *testing.T, responses []*mockResponse) *Owner {
 			t.Errorf("request %d body = %s, want %s", i+1, body, want.ExpectedBody)
 			w.WriteHeader(http.StatusBadRequest)
 			return
+		}
+		if want.CheckBody != nil {
+			if err := want.CheckBody(body); err != nil {
+				t.Errorf("request %d body: %v", i+1, err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 		}
 		for k, v := range want.ExpectedHeaders {
 			if h := r.Header.Get(k); h != v {
@@ -300,9 +308,9 @@ func TestRepositoryMoveUpdate(t *testing.T) {
 
 				meta := newSequenceMockOwner(t, responses)
 				r := rt.res()
-				state := rt.stateIn(tc.repositoryID)
+				state, config := rt.planInputs(t, tc.repositoryID, cty.StringVal("new-repo"))
 
-				diff, err := r.SimpleDiff(t.Context(), state, rt.configIn(t, cty.StringVal("new-repo")), meta)
+				diff, err := r.SimpleDiff(t.Context(), state, config, meta)
 				if err != nil {
 					t.Fatalf("unexpected plan error: %v", err)
 				}
@@ -328,9 +336,13 @@ func TestRepositoryMoveUpdate(t *testing.T) {
 					t.Errorf("repository_id = %q, want %q", v, tc.wantRepositoryID)
 				}
 				if tc.wantUpdated {
-					for k, want := range rt.afterUpdate {
-						if v := got.Attributes[k]; v != want {
-							t.Errorf("%s = %q, want %q", k, v, want)
+					want := maps.Clone(rt.afterUpdate)
+					if tc.wantMoved {
+						maps.Copy(want, rt.afterMove)
+					}
+					for k, w := range want {
+						if v := got.Attributes[k]; v != w {
+							t.Errorf("%s = %q, want %q", k, v, w)
 						}
 					}
 				}

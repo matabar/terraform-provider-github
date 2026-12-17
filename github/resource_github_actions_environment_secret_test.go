@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-testing/compare"
+	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -343,7 +346,7 @@ resource "github_actions_environment_secret" "test" {
 		})
 	})
 
-	t.Run("recreates_changed_repo", func(t *testing.T) {
+	t.Run("moves_to_changed_repo", func(t *testing.T) {
 		t.Parallel()
 
 		repo := mustCreateTestRepository(t)
@@ -370,11 +373,87 @@ resource "github_actions_environment_secret" "test" {
 					Config: fmt.Sprintf(config, repo2.GetName()),
 					ConfigPlanChecks: resource.ConfigPlanChecks{
 						PreApply: []plancheck.PlanCheck{
-							plancheck.ExpectResourceAction("github_actions_environment_secret.test", plancheck.ResourceActionReplace),
+							plancheck.ExpectResourceAction("github_actions_environment_secret.test", plancheck.ResourceActionUpdate),
 						},
 					},
+					ConfigStateChecks: []statecheck.StateCheck{
+						statecheck.ExpectKnownValue("github_actions_environment_secret.test", tfjsonpath.New("repository_id"), knownvalue.Int64Exact(repo2.GetID())),
+					},
+					Check: testAccCheckGithubActionsEnvironmentSecretAbsent(t, repo.GetName(), env.GetName(), "TEST"),
 				},
 			},
 		})
 	})
+
+	t.Run("moves_to_repo_created_in_same_apply", func(t *testing.T) {
+		t.Parallel()
+
+		repo := mustCreateTestRepository(t)
+		env := mustCreateTestRepositoryEnvironment(t, repo)
+		newRepoName := fmt.Sprintf("%s%s", testResourcePrefix, acctest.RandString(testRandomIDLength))
+
+		config := fmt.Sprintf(`
+resource "github_actions_environment_secret" "test" {
+  repository  = "%s"
+  environment = "%s"
+  secret_name = "TEST"
+  value       = "super_secret_value"
+}
+`, repo.GetName(), env.GetName())
+
+		configMoved := fmt.Sprintf(`
+resource "github_repository" "test" {
+  name       = "%s"
+  visibility = "private"
+}
+
+resource "github_repository_environment" "test" {
+  repository  = github_repository.test.name
+  environment = "%s"
+}
+
+resource "github_actions_environment_secret" "test" {
+  repository  = github_repository.test.name
+  environment = github_repository_environment.test.environment
+  secret_name = "TEST"
+  value       = "super_secret_value"
+}
+`, newRepoName, env.GetName())
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+				},
+				{
+					Config: configMoved,
+					ConfigPlanChecks: resource.ConfigPlanChecks{
+						PreApply: []plancheck.PlanCheck{
+							plancheck.ExpectResourceAction("github_actions_environment_secret.test", plancheck.ResourceActionUpdate),
+						},
+					},
+					ConfigStateChecks: []statecheck.StateCheck{
+						statecheck.CompareValuePairs("github_actions_environment_secret.test", tfjsonpath.New("repository_id"), "github_repository.test", tfjsonpath.New("repo_id"), compare.ValuesSame()),
+					},
+					Check: testAccCheckGithubActionsEnvironmentSecretAbsent(t, repo.GetName(), env.GetName(), "TEST"),
+				},
+			},
+		})
+	})
+}
+
+// testAccCheckGithubActionsEnvironmentSecretAbsent checks that the environment of the
+// repository has no actions secret named secretName.
+func testAccCheckGithubActionsEnvironmentSecretAbsent(t *testing.T, repoName, envName, secretName string) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		_, _, err := testAccConf.meta.v3client.Actions.GetEnvSecret(t.Context(), testAccConf.meta.name, repoName, envName, secretName)
+		if err == nil {
+			return fmt.Errorf("actions secret %s still exists in environment %s of repository %s", secretName, envName, repoName)
+		}
+		if isNotFoundError(err) {
+			return nil
+		}
+		return err
+	}
 }

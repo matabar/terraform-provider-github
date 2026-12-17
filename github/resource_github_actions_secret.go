@@ -29,7 +29,8 @@ func resourceGithubActionsSecret() *schema.Resource {
 		},
 
 		CustomizeDiff: customdiff.All(
-			diffRepository,
+			// key_id is computed again from the new repository's public key, unless it is configured.
+			diffRepositoryMove("created_at", "updated_at", "remote_updated_at", "key_id"),
 			diffSecret,
 		),
 
@@ -259,50 +260,53 @@ func resourceGithubActionsSecretUpdate(ctx context.Context, d *schema.ResourceDa
 
 	repoName, _ := d.Get("repository").(string)
 	secretName, _ := d.Get("secret_name").(string)
-	keyID, _ := d.Get("key_id").(string)
-	encryptedValue, _ := tfpluginv2util.GetKeysOk[string](d, "value_encrypted", "encrypted_value")
-
-	var publicKey string
-	if len(keyID) == 0 || len(encryptedValue) == 0 {
-		ki, pk, err := getPublicKeyDetails(ctx, meta, repoName)
-		if err != nil {
-			return diag.FromErr(err)
-		}
-
-		keyID = ki
-		publicKey = pk
-	}
-
-	if len(encryptedValue) == 0 {
-		plaintextValue, _ := tfpluginv2util.GetKeysOk[string](d, "value", "plaintext_value")
-
-		encryptedBytes, err := encryptPlaintext(plaintextValue, publicKey)
-		if err != nil {
-			return diag.FromErr(err)
-		}
-		encryptedValue = base64.StdEncoding.EncodeToString(encryptedBytes)
-	}
-
-	secretReq := github.SecretRequest{
-		KeyID:          keyID,
-		EncryptedValue: encryptedValue,
-	}
-
-	if _, err := client.Actions.CreateOrUpdateRepoSecret(ctx, owner, repoName, secretName, secretReq); err != nil {
-		return diag.FromErr(err)
-	}
 
 	id, err := buildID(repoName, secretName)
 	if err != nil {
 		return diag.FromErr(err)
 	}
-	d.SetId(id)
 
-	if err := d.Set("key_id", keyID); err != nil {
+	change, err := resolveRepositoryChange(ctx, d, meta)
+	if err != nil {
 		return diag.FromErr(err)
 	}
 
-	// GitHub API does not return on update so we have to lookup the secret to get timestamps.
+	// put sets the secret in repo, encrypting a plaintext value with the public key of repo.
+	put := func(ctx context.Context, repo string) error {
+		secretReq, err := secretRequest(d, func() (string, string, error) {
+			return getPublicKeyDetails(ctx, meta, repo)
+		})
+		if err != nil {
+			return err
+		}
+
+		if _, err := client.Actions.CreateOrUpdateRepoSecret(ctx, owner, repo, secretName, secretReq); err != nil {
+			return err
+		}
+
+		return d.Set("key_id", secretReq.KeyID)
+	}
+
+	if change.moved {
+		create := func(ctx context.Context, repo string) (string, error) {
+			return id, put(ctx, repo)
+		}
+		remove := func(ctx context.Context, repo, _ string) error {
+			_, err := client.Actions.DeleteRepoSecret(ctx, owner, repo, secretName)
+			return err
+		}
+		if err := moveRepositoryResource(ctx, d, meta, change, create, remove); err != nil {
+			return diag.FromErr(err)
+		}
+	} else {
+		if err := put(ctx, repoName); err != nil {
+			return diag.FromErr(err)
+		}
+
+		d.SetId(id)
+	}
+
+	// GitHub API does not return on update or create so we have to lookup the secret to get timestamps.
 	if secret, err := retryUntilResourceFound(ctx, func() (*github.Secret, error) {
 		val, _, err := client.Actions.GetRepoSecret(ctx, owner, repoName, secretName)
 		return val, err
@@ -390,6 +394,41 @@ func getPublicKeyDetails(ctx context.Context, meta *Owner, repository string) (s
 	}
 
 	return publicKey.GetKeyID(), publicKey.GetKey(), err
+}
+
+// secretRequest returns the request that sets a repository secret to the value in d. A configured value_encrypted or
+// encrypted_value is sent as it is, with the configured key_id, or with the key ID getKey returns when none is
+// configured; a plaintext value is encrypted with the public key getKey returns. getKey returns the key ID and the
+// Base64 public key of the repository or environment the secret is set in.
+func secretRequest(d *schema.ResourceData, getKey func() (string, string, error)) (github.SecretRequest, error) {
+	keyID, _ := d.Get("key_id").(string)
+	encryptedValue, _ := tfpluginv2util.GetKeysOk[string](d, "value_encrypted", "encrypted_value")
+
+	var publicKey string
+	if len(keyID) == 0 || len(encryptedValue) == 0 {
+		ki, pk, err := getKey()
+		if err != nil {
+			return github.SecretRequest{}, err
+		}
+
+		keyID = ki
+		publicKey = pk
+	}
+
+	if len(encryptedValue) == 0 {
+		plaintextValue, _ := tfpluginv2util.GetKeysOk[string](d, "value", "plaintext_value")
+
+		encryptedBytes, err := encryptPlaintext(plaintextValue, publicKey)
+		if err != nil {
+			return github.SecretRequest{}, err
+		}
+		encryptedValue = base64.StdEncoding.EncodeToString(encryptedBytes)
+	}
+
+	return github.SecretRequest{
+		KeyID:          keyID,
+		EncryptedValue: encryptedValue,
+	}, nil
 }
 
 func encryptPlaintext(plaintext, publicKeyB64 string) ([]byte, error) {

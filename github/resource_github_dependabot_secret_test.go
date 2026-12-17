@@ -5,10 +5,13 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-testing/compare"
+	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 )
 
@@ -303,7 +306,7 @@ resource "github_dependabot_secret" "test" {
 		})
 	})
 
-	t.Run("recreates_changed_repo", func(t *testing.T) {
+	t.Run("moves_to_changed_repo", func(t *testing.T) {
 		t.Parallel()
 
 		repo := mustCreateTestRepository(t)
@@ -327,11 +330,79 @@ resource "github_dependabot_secret" "test" {
 					Config: fmt.Sprintf(config, repo2.GetName()),
 					ConfigPlanChecks: resource.ConfigPlanChecks{
 						PreApply: []plancheck.PlanCheck{
-							plancheck.ExpectResourceAction("github_dependabot_secret.test", plancheck.ResourceActionReplace),
+							plancheck.ExpectResourceAction("github_dependabot_secret.test", plancheck.ResourceActionUpdate),
 						},
 					},
+					ConfigStateChecks: []statecheck.StateCheck{
+						statecheck.ExpectKnownValue("github_dependabot_secret.test", tfjsonpath.New("repository_id"), knownvalue.Int64Exact(repo2.GetID())),
+					},
+					Check: testAccCheckGithubDependabotSecretAbsent(t, repo.GetName(), "TEST"),
 				},
 			},
 		})
 	})
+
+	t.Run("moves_to_repo_created_in_same_apply", func(t *testing.T) {
+		t.Parallel()
+
+		repo := mustCreateTestRepository(t)
+		newRepoName := fmt.Sprintf("%s%s", testResourcePrefix, acctest.RandString(testRandomIDLength))
+
+		config := fmt.Sprintf(`
+resource "github_dependabot_secret" "test" {
+  repository  = "%s"
+  secret_name = "TEST"
+  value       = "super_secret_value"
+}
+`, repo.GetName())
+
+		configMoved := fmt.Sprintf(`
+resource "github_repository" "test" {
+  name       = "%s"
+  visibility = "private"
+}
+
+resource "github_dependabot_secret" "test" {
+  repository  = github_repository.test.name
+  secret_name = "TEST"
+  value       = "super_secret_value"
+}
+`, newRepoName)
+
+		resource.Test(t, resource.TestCase{
+			ProviderFactories: providerFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config,
+				},
+				{
+					Config: configMoved,
+					ConfigPlanChecks: resource.ConfigPlanChecks{
+						PreApply: []plancheck.PlanCheck{
+							plancheck.ExpectResourceAction("github_dependabot_secret.test", plancheck.ResourceActionUpdate),
+						},
+					},
+					ConfigStateChecks: []statecheck.StateCheck{
+						statecheck.CompareValuePairs("github_dependabot_secret.test", tfjsonpath.New("repository_id"), "github_repository.test", tfjsonpath.New("repo_id"), compare.ValuesSame()),
+					},
+					Check: testAccCheckGithubDependabotSecretAbsent(t, repo.GetName(), "TEST"),
+				},
+			},
+		})
+	})
+}
+
+// testAccCheckGithubDependabotSecretAbsent checks that the repository has no
+// Dependabot secret named secretName.
+func testAccCheckGithubDependabotSecretAbsent(t *testing.T, repoName, secretName string) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		_, _, err := testAccConf.meta.v3client.Dependabot.GetRepoSecret(t.Context(), testAccConf.meta.name, repoName, secretName)
+		if err == nil {
+			return fmt.Errorf("Dependabot secret %s still exists in repository %s", secretName, repoName)
+		}
+		if isNotFoundError(err) {
+			return nil
+		}
+		return err
+	}
 }

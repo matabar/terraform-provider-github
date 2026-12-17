@@ -57,7 +57,9 @@ without triggering a destroy/recreate cycle:
   include it via `customdiff.All(...)` when multiple `CustomizeDiff` funcs
   are needed), passing the computed attributes that change when the
   object is created again in another repository (for example
-  `created_at`). It never forces a replacement for a `repository`
+  `created_at`). An optional and computed attribute in that list, such
+  as a secret's `key_id`, is marked unknown only when the configuration
+  does not set it. It never forces a replacement for a `repository`
   change: it plans an update and marks `repository_id` and those
   attributes unknown, unless the new name already resolves to the stored
   `repository_id` at plan time (a rename). A CustomizeDiff must give the

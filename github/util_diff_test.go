@@ -1,17 +1,24 @@
 package github
 
 import (
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
 	"maps"
 	"net/http"
 	"testing"
 
+	"github.com/google/go-github/v92/github"
 	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
+	"golang.org/x/crypto/nacl/box"
 )
 
 // testResourceConfig builds a configuration for r from attrs, with every
-// other attribute of the resource left null.
+// other attribute of the resource left null, keeping the raw value in
+// CtyValue.
 func testResourceConfig(t *testing.T, r *schema.Resource, attrs map[string]cty.Value) *terraform.ResourceConfig {
 	t.Helper()
 
@@ -25,7 +32,11 @@ func testResourceConfig(t *testing.T, r *schema.Resource, attrs map[string]cty.V
 		vals[name] = cty.NullVal(ty)
 	}
 
-	return terraform.NewResourceConfigShimmed(cty.ObjectVal(vals), block)
+	obj := cty.ObjectVal(vals)
+	config := terraform.NewResourceConfigShimmed(obj, block)
+	config.CtyValue = obj
+
+	return config
 }
 
 // repositoryMoveTestResource describes a resource that uses diffRepositoryMove
@@ -67,6 +78,10 @@ type repositoryMoveTestResource struct {
 	// afterUpdate holds the state attributes expected after a successful
 	// rename or move, besides id, repository and repository_id.
 	afterUpdate map[string]string
+	// afterMove holds the state attributes expected after a successful move
+	// that differ from afterUpdate, such as the key ID of a secret encrypted
+	// for the new repository. It may be nil.
+	afterMove map[string]string
 }
 
 // actionsVariableMoveBody is the variable the mock API returns after a
@@ -127,6 +142,135 @@ func errorBodyFor(status int, errBody string) string {
 	return errBody
 }
 
+// testSecretKey is a repository public key that the mock API returns, with
+// its private key to check what the provider encrypted with it.
+type testSecretKey struct {
+	id         string
+	publicKey  *[32]byte
+	privateKey *[32]byte
+}
+
+// newTestSecretKey returns a new key pair with the key ID id.
+func newTestSecretKey(id string) testSecretKey {
+	publicKey, privateKey, err := box.GenerateKey(rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	return testSecretKey{id: id, publicKey: publicKey, privateKey: privateKey}
+}
+
+// The public keys of the repository before a move, which a rename keeps, and
+// of the repository after a move.
+var (
+	secretMoveOldKey = newTestSecretKey("key-42")
+	secretMoveNewKey = newTestSecretKey("key-43")
+)
+
+// secretMoveValue is the plaintext value of the secrets in
+// repositoryMoveTestResources.
+const secretMoveValue = "super_secret_value"
+
+// secretMoveBody is the secret the mock API returns after a rename or a move,
+// with the timestamps in secretAfterUpdate.
+const secretMoveBody = `{"name": "TEST", "created_at": "2026-02-01T00:00:00Z", "updated_at": "2026-02-01T00:00:00Z"}`
+
+// secretMoveState and secretMoveConfig are the prior state and configuration
+// attributes of a secret named TEST with a plaintext value, besides those of
+// its scope (such as an environment).
+var (
+	secretMoveState = map[string]string{
+		"secret_name":       "TEST",
+		"value":             secretMoveValue,
+		"key_id":            secretMoveOldKey.id,
+		"created_at":        "2026-01-01 00:00:00 +0000 UTC",
+		"updated_at":        "2026-01-01 00:00:00 +0000 UTC",
+		"remote_updated_at": "2026-01-01 00:00:00 +0000 UTC",
+	}
+	secretMoveConfig = map[string]cty.Value{
+		"secret_name": cty.StringVal("TEST"),
+		"value":       cty.StringVal(secretMoveValue),
+	}
+)
+
+// secretAfterUpdate holds the state attributes expected after a rename; a
+// move overrides key_id with the new repository's key.
+var secretAfterUpdate = map[string]string{
+	"key_id":            secretMoveOldKey.id,
+	"created_at":        "2026-02-01 00:00:00 +0000 UTC",
+	"updated_at":        "2026-02-01 00:00:00 +0000 UTC",
+	"remote_updated_at": "2026-02-01 00:00:00 +0000 UTC",
+}
+
+// secretMoveTestResource returns the entry of a repository secret resource
+// whose secrets live under path in a repository, such as
+// "/actions/secrets", with the public key at path + "/public-key". A rename
+// encrypts the value with the key of the repository, which it keeps, and a
+// move encrypts it with the key of the new repository.
+func secretMoveTestResource(name string, res func() *schema.Resource, path string, scopeState map[string]string, scopeConfig map[string]cty.Value, id func(repo string) string) repositoryMoveTestResource {
+	put := func(repo string, key testSecretKey, status int, errBody string) []*mockResponse {
+		publicKey := fmt.Sprintf(`{"key_id": %q, "key": %q}`, key.id, base64.StdEncoding.EncodeToString(key.publicKey[:]))
+		return []*mockResponse{
+			{ExpectedUri: "/repos/owner/" + repo + path + "/public-key", ExpectedMethod: "GET", StatusCode: http.StatusOK, ResponseBody: publicKey},
+			{ExpectedUri: "/repos/owner/" + repo + path + "/TEST", ExpectedMethod: "PUT", CheckBody: checkSecretBody(key), StatusCode: status, ResponseBody: errorBodyFor(status, errBody)},
+		}
+	}
+	read := func(repo string) []*mockResponse {
+		return []*mockResponse{{ExpectedUri: "/repos/owner/" + repo + path + "/TEST", ExpectedMethod: "GET", StatusCode: http.StatusOK, ResponseBody: secretMoveBody}}
+	}
+
+	state := maps.Clone(secretMoveState)
+	maps.Copy(state, scopeState)
+	config := maps.Clone(secretMoveConfig)
+	maps.Copy(config, scopeConfig)
+
+	return repositoryMoveTestResource{
+		name:     name,
+		res:      res,
+		state:    state,
+		config:   config,
+		computed: []string{"created_at", "updated_at", "remote_updated_at", "key_id"},
+		id:       func(repo string, _ bool) string { return id(repo) },
+		update: func(repo string) []*mockResponse {
+			return append(put(repo, secretMoveOldKey, http.StatusNoContent, ""), read(repo)...)
+		},
+		create: func(repo string, status int, errBody string) []*mockResponse {
+			return put(repo, secretMoveNewKey, status, errBody)
+		},
+		read: read,
+		remove: func(repo string, status int, errBody string) []*mockResponse {
+			return []*mockResponse{{ExpectedUri: "/repos/owner/" + repo + path + "/TEST", ExpectedMethod: "DELETE", StatusCode: status, ResponseBody: errorBodyFor(status, errBody)}}
+		},
+		afterUpdate: secretAfterUpdate,
+		afterMove:   map[string]string{"key_id": secretMoveNewKey.id},
+	}
+}
+
+// checkSecretBody returns a check that a request sets secretMoveValue
+// encrypted with key, and names key's ID.
+func checkSecretBody(key testSecretKey) func(body []byte) error {
+	return func(body []byte) error {
+		var req github.SecretRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			return err
+		}
+		if req.KeyID != key.id {
+			return fmt.Errorf("key_id = %q, want %q", req.KeyID, key.id)
+		}
+		encrypted, err := base64.StdEncoding.DecodeString(req.EncryptedValue)
+		if err != nil {
+			return err
+		}
+		plaintext, ok := box.OpenAnonymous(nil, encrypted, key.publicKey, key.privateKey)
+		if !ok {
+			return fmt.Errorf("encrypted_value does not decrypt with key %s", key.id)
+		}
+		if string(plaintext) != secretMoveValue {
+			return fmt.Errorf("encrypted_value decrypts to %q, want %q", plaintext, secretMoveValue)
+		}
+		return nil
+	}
+}
+
 // repositoryMoveTestResources lists every resource that uses
 // diffRepositoryMove.
 var repositoryMoveTestResources = []repositoryMoveTestResource{
@@ -174,6 +318,13 @@ var repositoryMoveTestResources = []repositoryMoveTestResource{
 		remove:      actionsVariableRemoveSteps("/environments/prod/variables/TEST"),
 		afterUpdate: actionsVariableAfterMove,
 	},
+	secretMoveTestResource("github_actions_secret", resourceGithubActionsSecret, "/actions/secrets", nil, nil,
+		func(repo string) string { return repo + ":TEST" }),
+	secretMoveTestResource("github_actions_environment_secret", resourceGithubActionsEnvironmentSecret, "/environments/prod/secrets",
+		map[string]string{"environment": "prod"}, map[string]cty.Value{"environment": cty.StringVal("prod")},
+		func(repo string) string { return repo + ":prod:TEST" }),
+	secretMoveTestResource("github_dependabot_secret", resourceGithubDependabotSecret, "/dependabot/secrets", nil, nil,
+		func(repo string) string { return repo + ":TEST" }),
 }
 
 // stateIn returns the prior state of rt in "old-repo" with the given
@@ -189,6 +340,20 @@ func (rt repositoryMoveTestResource) stateIn(repositoryID string) *terraform.Ins
 	maps.Copy(attrs, rt.state)
 
 	return &terraform.InstanceState{ID: attrs["id"], Attributes: attrs}
+}
+
+// planInputs returns the prior state of rt in "old-repo" with the given
+// repository_id ("" leaves it out) and the configuration of rt in repository.
+// The state carries the raw configuration, as the SDK's plugin server sets it
+// for a plan, so a diff can tell a configured attribute from a computed one.
+func (rt repositoryMoveTestResource) planInputs(t *testing.T, repositoryID string, repository cty.Value) (*terraform.InstanceState, *terraform.ResourceConfig) {
+	t.Helper()
+
+	state := rt.stateIn(repositoryID)
+	config := rt.configIn(t, repository)
+	state.RawConfig = config.CtyValue
+
+	return state, config
 }
 
 // configIn returns the configuration of rt in repository.
@@ -276,7 +441,9 @@ func TestDiffRepositoryMove(t *testing.T) {
 				meta := newSequenceMockOwner(t, tc.responses)
 				r := rt.res()
 
-				diff, err := r.SimpleDiff(t.Context(), rt.stateIn(tc.repositoryID), rt.configIn(t, tc.repository), meta)
+				state, config := rt.planInputs(t, tc.repositoryID, tc.repository)
+
+				diff, err := r.SimpleDiff(t.Context(), state, config, meta)
 				if tc.wantErr {
 					if err == nil {
 						t.Fatal("expected an error, got none")
@@ -310,5 +477,56 @@ func TestDiffRepositoryMove(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestDiffRepositoryMoveKeepsConfiguredKeyID checks that a move of a secret
+// whose value is encrypted in the configuration keeps the configured key_id
+// in the plan, and sends the configured value and key_id to the new
+// repository without fetching its public key.
+func TestDiffRepositoryMoveKeepsConfiguredKeyID(t *testing.T) {
+	t.Parallel()
+
+	rt := secretMoveTestResource("github_actions_secret", resourceGithubActionsSecret, "/actions/secrets", nil, nil,
+		func(repo string) string { return repo + ":TEST" })
+	rt.config = map[string]cty.Value{
+		"secret_name":     cty.StringVal("TEST"),
+		"key_id":          cty.StringVal("configured-key"),
+		"value_encrypted": cty.StringVal("ZW5jcnlwdGVk"),
+	}
+	delete(rt.state, "value")
+	rt.state["key_id"] = "configured-key"
+	rt.state["value_encrypted"] = "ZW5jcnlwdGVk"
+
+	meta := newSequenceMockOwner(t, []*mockResponse{
+		{ExpectedUri: "/repos/owner/new-repo", ExpectedMethod: "GET", StatusCode: http.StatusOK, ResponseBody: `{"id": 43, "name": "new-repo"}`},
+		{ExpectedUri: "/repos/owner/new-repo", ExpectedMethod: "GET", StatusCode: http.StatusOK, ResponseBody: `{"id": 43, "name": "new-repo"}`},
+		{ExpectedUri: "/repos/owner/new-repo/actions/secrets/TEST", ExpectedMethod: "PUT", ExpectedBody: []byte(`{"key_id":"configured-key","encrypted_value":"ZW5jcnlwdGVk"}`), StatusCode: http.StatusCreated},
+		{ExpectedUri: "/repos/owner/old-repo/actions/secrets/TEST", ExpectedMethod: "DELETE", StatusCode: http.StatusNoContent},
+		{ExpectedUri: "/repos/owner/new-repo/actions/secrets/TEST", ExpectedMethod: "GET", StatusCode: http.StatusOK, ResponseBody: secretMoveBody},
+	})
+	r := rt.res()
+	state, config := rt.planInputs(t, "42", cty.StringVal("new-repo"))
+
+	diff, err := r.SimpleDiff(t.Context(), state, config, meta)
+	if err != nil {
+		t.Fatalf("unexpected plan error: %v", err)
+	}
+	if a, ok := diff.Attributes["key_id"]; ok && a != nil && a.NewComputed {
+		t.Error("key_id NewComputed = true, want the configured value kept")
+	}
+	if a, ok := diff.Attributes["created_at"]; !ok || a == nil || !a.NewComputed {
+		t.Error("created_at NewComputed = false, want true")
+	}
+
+	got, diags := r.Apply(t.Context(), state, diff, meta)
+	if diags.HasError() {
+		t.Fatalf("unexpected apply error: %v", diags)
+	}
+	if v := got.Attributes["key_id"]; v != "configured-key" {
+		t.Errorf("key_id = %q, want %q", v, "configured-key")
+	}
+	if v := got.Attributes["repository_id"]; v != "43" {
+		t.Errorf("repository_id = %q, want %q", v, "43")
 	}
 }

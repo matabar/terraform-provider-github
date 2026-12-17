@@ -87,7 +87,8 @@ func diffRepository(ctx context.Context, diff *schema.ResourceDiff, m any) error
 // plan time (an unknown name, or one created in the same apply) can exist with another ID by then. So the diff never
 // forces a replacement for a repository change: it plans an update and marks repository_id and the given computed
 // attributes unknown, unless the new name already resolves to the stored repository ID (a rename), where they stay
-// known.
+// known. A computed attribute that is also optional, such as the key_id of a secret, is marked unknown only when the
+// configuration does not set it.
 func diffRepositoryMove(computed ...string) schema.CustomizeDiffFunc {
 	return func(ctx context.Context, diff *schema.ResourceDiff, m any) error {
 		if len(diff.Id()) == 0 || !diff.HasChange("repository") {
@@ -96,8 +97,13 @@ func diffRepositoryMove(computed ...string) schema.CustomizeDiffFunc {
 
 		ctx = tflog.SetField(ctx, "id", diff.Id())
 
+		rawConfig := diff.GetRawConfig()
 		setComputed := func() error {
 			for _, k := range append([]string{"repository_id"}, computed...) {
+				// A configured optional attribute keeps the value the configuration gives it.
+				if !rawConfig.IsNull() && rawConfig.Type().HasAttribute(k) && !rawConfig.GetAttr(k).IsNull() {
+					continue
+				}
 				if err := diff.SetNewComputed(k); err != nil {
 					return fmt.Errorf("failed to set new computed for %s: %w", k, err)
 				}
