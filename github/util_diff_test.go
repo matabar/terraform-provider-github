@@ -918,3 +918,32 @@ func TestRepositoryFileMoveCommitSettings(t *testing.T) {
 		t.Fatalf("unexpected apply error: %v", diags)
 	}
 }
+
+// TestRepositoryFileRenameWithContentChange checks that a rename that also
+// changes the content updates the file in the renamed repository with the
+// blob SHA of the prior state, although the plan marks sha unknown.
+func TestRepositoryFileRenameWithContentChange(t *testing.T) {
+	t.Parallel()
+
+	rt := repositoryFileMoveTestResource()
+	rt.config["content"] = cty.StringVal("changed")
+
+	repo := &mockResponse{ExpectedUri: "/repos/owner/new-repo", ExpectedMethod: "GET", StatusCode: http.StatusOK, ResponseBody: `{"id": 42, "name": "new-repo"}`}
+	responses := []*mockResponse{
+		repo, repo,
+		{ExpectedUri: "/repos/owner/new-repo/contents/README.md", ExpectedMethod: "PUT", CheckBody: checkFileBody("changed", "Update README.md", fileOldBlob), StatusCode: http.StatusOK, ResponseBody: `{"commit": {"sha": "commit-4"}}`},
+	}
+	responses = append(responses, fileMoveRead("new-repo", fileNewBlob, "commit-4")...)
+
+	meta := newSequenceMockOwner(t, responses)
+	r := rt.res()
+	state, config := rt.planInputs(t, "42", cty.StringVal("new-repo"))
+
+	diff, err := r.SimpleDiff(t.Context(), state, config, meta)
+	if err != nil {
+		t.Fatalf("unexpected plan error: %v", err)
+	}
+	if _, diags := r.Apply(t.Context(), state, diff, meta); diags.HasError() {
+		t.Fatalf("unexpected apply error: %v", diags)
+	}
+}

@@ -440,6 +440,11 @@ func resourceGithubRepositoryFileUpdate(ctx context.Context, d *schema.ResourceD
 		}
 	case resourceGithubRepositoryFileChanged(d):
 		opts := resourceGithubRepositoryFileOptions(d)
+		// The plan marks sha unknown for a rename, so the blob SHA to update is the one in the prior state.
+		priorSHA, _ := d.GetChange("sha")
+		if sha, _ := priorSHA.(string); sha != "" {
+			opts.SHA = new(sha)
+		}
 
 		if opts.Message == nil || *opts.Message == fmt.Sprintf("Add %s", file) {
 			opts.Message = new(fmt.Sprintf("Update %s", file))
