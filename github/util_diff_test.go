@@ -336,6 +336,84 @@ func releaseMoveTestResource() repositoryMoveTestResource {
 	}
 }
 
+// branchDefaultMoveSteps returns the step that sets the default branch of
+// repo to "main", which is both the update of a rename and the create of a
+// move. GitHub answers with the repository; the resource makes no read after
+// it.
+func branchDefaultMoveSteps(repo string, status int, errBody string) []*mockResponse {
+	body := errBody
+	if status >= 200 && status < 300 {
+		body = `{"id": 43, "name": "` + repo + `", "default_branch": "main"}`
+	}
+	return []*mockResponse{{
+		ExpectedUri:    "/repos/owner/" + repo,
+		ExpectedMethod: "PATCH",
+		ExpectedBody:   []byte(`{"default_branch":"main"}`),
+		StatusCode:     status,
+		ResponseBody:   body,
+	}}
+}
+
+// privateReportingSteps returns the request that enables private
+// vulnerability reporting in a repository, answered with status. GitHub
+// answers it with no body, so a failing create is not exercised for this
+// resource beyond its status.
+func privateReportingSteps(method string, status int) func(repo string) []*mockResponse {
+	return func(repo string) []*mockResponse {
+		return []*mockResponse{{ExpectedUri: "/repos/owner/" + repo + "/private-vulnerability-reporting", ExpectedMethod: method, StatusCode: status, ResponseBody: errorBodyFor(status, `{"message": "Already exists"}`)}}
+	}
+}
+
+// environmentMoveBody is the environment the mock API returns after a
+// create or update of an environment.
+const environmentMoveBody = `{"name": "prod"}`
+
+// checkEnvironmentBody checks that a request that creates or updates an
+// environment sends the wait timer and the reviewers of the configuration, so
+// a move creates the environment in the new repository with its settings.
+func checkEnvironmentBody(body []byte) error {
+	var req struct {
+		WaitTimer *int `json:"wait_timer"`
+		Reviewers []struct {
+			Type string `json:"type"`
+			ID   int64  `json:"id"`
+		} `json:"reviewers"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		return err
+	}
+	if req.WaitTimer == nil || *req.WaitTimer != 30 {
+		return fmt.Errorf("wait_timer = %v, want 30", req.WaitTimer)
+	}
+	if len(req.Reviewers) != 1 || req.Reviewers[0].Type != "User" || req.Reviewers[0].ID != 7 {
+		return fmt.Errorf("reviewers = %v, want the user 7", req.Reviewers)
+	}
+	return nil
+}
+
+// environmentMoveSteps returns the step of one request to path in a
+// repository with the given method, answered with status. A request that
+// creates or updates the environment checks its body with
+// checkEnvironmentBody.
+func environmentMoveSteps(method, path string) func(repo string, status int, errBody string) []*mockResponse {
+	return func(repo string, status int, errBody string) []*mockResponse {
+		step := &mockResponse{ExpectedUri: "/repos/owner/" + repo + path, ExpectedMethod: method, StatusCode: status, ResponseBody: errorBodyFor(status, errBody)}
+		if method == "PUT" {
+			step.CheckBody = checkEnvironmentBody
+			if status >= 200 && status < 300 {
+				step.ResponseBody = environmentMoveBody
+			}
+		}
+		return []*mockResponse{step}
+	}
+}
+
+// policyMoveBody returns the deployment branch policy the mock API returns
+// with the given ID.
+func policyMoveBody(id int) string {
+	return fmt.Sprintf(`{"id": %d, "name": "main", "type": "branch"}`, id)
+}
+
 // repositoryMoveTestResources lists every resource that uses
 // diffRepositoryMove.
 var repositoryMoveTestResources = []repositoryMoveTestResource{
@@ -383,6 +461,25 @@ var repositoryMoveTestResources = []repositoryMoveTestResource{
 		remove:      actionsVariableRemoveSteps("/environments/prod/variables/TEST"),
 		afterUpdate: actionsVariableAfterMove,
 	},
+	{
+		name: "github_branch_default",
+		res:  resourceGithubBranchDefault,
+		state: map[string]string{
+			"branch": "main",
+			"rename": "false",
+		},
+		config: map[string]cty.Value{
+			"branch": cty.StringVal("main"),
+		},
+		id:     func(repo string, _ bool) string { return repo },
+		update: func(repo string) []*mockResponse { return branchDefaultMoveSteps(repo, http.StatusOK, "") },
+		create: branchDefaultMoveSteps,
+		// The update makes no read, and the old repository keeps its default
+		// branch, so a move deletes nothing from it.
+		read:        func(string) []*mockResponse { return nil },
+		remove:      func(string, int, string) []*mockResponse { return nil },
+		afterUpdate: map[string]string{"branch": "main"},
+	},
 	secretMoveTestResource("github_actions_secret", resourceGithubActionsSecret, "/actions/secrets", nil, nil,
 		func(repo string) string { return repo + ":TEST" }),
 	secretMoveTestResource("github_actions_environment_secret", resourceGithubActionsEnvironmentSecret, "/environments/prod/secrets",
@@ -390,7 +487,265 @@ var repositoryMoveTestResources = []repositoryMoveTestResource{
 		func(repo string) string { return repo + ":prod:TEST" }),
 	secretMoveTestResource("github_dependabot_secret", resourceGithubDependabotSecret, "/dependabot/secrets", nil, nil,
 		func(repo string) string { return repo + ":TEST" }),
+	collaboratorsMoveTestResource(),
+	{
+		name:  "github_repository_private_vulnerability_reporting",
+		res:   resourceGithubRepositoryPrivateVulnerabilityReporting,
+		state: map[string]string{"enabled": "true"},
+		config: map[string]cty.Value{
+			"enabled": cty.True,
+		},
+		// The ID is the ID of the repository.
+		id: func(repo string, moved bool) string {
+			if moved {
+				return "43"
+			}
+			return "42"
+		},
+		update: privateReportingSteps("PUT", http.StatusNoContent),
+		create: func(repo string, status int, errBody string) []*mockResponse {
+			return privateReportingSteps("PUT", status)(repo)
+		},
+		read: func(string) []*mockResponse { return nil },
+		remove: func(repo string, status int, errBody string) []*mockResponse {
+			return []*mockResponse{{ExpectedUri: "/repos/owner/" + repo + "/private-vulnerability-reporting", ExpectedMethod: "DELETE", StatusCode: status, ResponseBody: errorBodyFor(status, errBody)}}
+		},
+	},
+	{
+		// The reviewers are in the configuration only: the state of a set
+		// is keyed by hashes the test does not need to reproduce, and a
+		// plan that adds them still sends them with the update.
+		name: "github_repository_environment",
+		res:  resourceGithubRepositoryEnvironment,
+		state: map[string]string{
+			"environment":       "prod",
+			"can_admins_bypass": "true",
+			"wait_timer":        "30",
+		},
+		config: map[string]cty.Value{
+			"environment": cty.StringVal("prod"),
+			"wait_timer":  cty.NumberIntVal(30),
+			"reviewers": cty.ListVal([]cty.Value{cty.ObjectVal(map[string]cty.Value{
+				"teams": cty.NullVal(cty.Set(cty.Number)),
+				"users": cty.SetVal([]cty.Value{cty.NumberIntVal(7)}),
+			})}),
+		},
+		computed: nil,
+		id:       func(repo string, _ bool) string { return repo + ":prod" },
+		update: func(repo string) []*mockResponse {
+			return environmentMoveSteps("PUT", "/environments/prod")(repo, http.StatusOK, "")
+		},
+		create: func(repo string, status int, errBody string) []*mockResponse {
+			return environmentMoveSteps("PUT", "/environments/prod")(repo, status, errBody)
+		},
+		read: func(string) []*mockResponse { return nil },
+		remove: func(repo string, status int, errBody string) []*mockResponse {
+			return environmentMoveSteps("DELETE", "/environments/prod")(repo, status, errBody)
+		},
+		afterUpdate: map[string]string{"wait_timer": "30"},
+	},
+	{
+		name: "github_repository_environment_deployment_policy",
+		res:  resourceGithubRepositoryEnvironmentDeploymentPolicy,
+		state: map[string]string{
+			"environment":    "prod",
+			"branch_pattern": "main",
+			"policy_id":      "5",
+		},
+		config: map[string]cty.Value{
+			"environment":    cty.StringVal("prod"),
+			"branch_pattern": cty.StringVal("main"),
+		},
+		computed: []string{"policy_id"},
+		id: func(repo string, moved bool) string {
+			if moved {
+				return repo + ":prod:77"
+			}
+			return repo + ":prod:5"
+		},
+		update: func(repo string) []*mockResponse {
+			return []*mockResponse{{ExpectedUri: "/repos/owner/" + repo + "/environments/prod/deployment-branch-policies/5", ExpectedMethod: "PUT", ExpectedBody: []byte(`{"name":"main"}`), StatusCode: http.StatusOK, ResponseBody: policyMoveBody(5)}}
+		},
+		create: func(repo string, status int, errBody string) []*mockResponse {
+			body := errBody
+			if status >= 200 && status < 300 {
+				body = policyMoveBody(77)
+			}
+			return []*mockResponse{{ExpectedUri: "/repos/owner/" + repo + "/environments/prod/deployment-branch-policies", ExpectedMethod: "POST", ExpectedBody: []byte(`{"name":"main","type":"branch"}`), StatusCode: status, ResponseBody: body}}
+		},
+		read: func(string) []*mockResponse { return nil },
+		remove: func(repo string, status int, errBody string) []*mockResponse {
+			return []*mockResponse{{ExpectedUri: "/repos/owner/" + repo + "/environments/prod/deployment-branch-policies/5", ExpectedMethod: "DELETE", StatusCode: status, ResponseBody: errorBodyFor(status, errBody)}}
+		},
+		afterUpdate: map[string]string{"policy_id": "5"},
+		afterMove:   map[string]string{"policy_id": "77"},
+	},
+	customPropertyMoveTestResource(),
+	repositoryFileMoveTestResource(),
 	releaseMoveTestResource(),
+}
+
+// customPropertyMoveTestResource returns the entry of
+// github_repository_custom_property, whose value is set and cleared with a
+// PATCH of the repository's property values: a rename and a move set
+// "my-value", and the delete from the old repository sets null, which
+// clears it. The resource reads nothing after an update.
+func customPropertyMoveTestResource() repositoryMoveTestResource {
+	patch := func(repo string, status int, errBody string, value any) []*mockResponse {
+		return []*mockResponse{{
+			ExpectedUri:    "/repos/owner/" + repo + "/properties/values",
+			ExpectedMethod: "PATCH",
+			CheckBody: func(body []byte) error {
+				var req struct {
+					Properties []struct {
+						PropertyName string `json:"property_name"`
+						Value        any    `json:"value"`
+					} `json:"properties"`
+				}
+				if err := json.Unmarshal(body, &req); err != nil {
+					return err
+				}
+				if len(req.Properties) != 1 || req.Properties[0].PropertyName != "test-property" || req.Properties[0].Value != value {
+					return fmt.Errorf("properties = %+v, want test-property = %v", req.Properties, value)
+				}
+				return nil
+			},
+			StatusCode:   status,
+			ResponseBody: errorBodyFor(status, errBody),
+		}}
+	}
+
+	return repositoryMoveTestResource{
+		name: "github_repository_custom_property",
+		res:  resourceGithubRepositoryCustomProperty,
+		state: map[string]string{
+			"property_name":    "test-property",
+			"property_type":    "string",
+			"property_value.#": "1",
+			fmt.Sprintf("property_value.%d", schema.HashString("my-value")): "my-value",
+		},
+		config: map[string]cty.Value{
+			"property_name":  cty.StringVal("test-property"),
+			"property_type":  cty.StringVal("string"),
+			"property_value": cty.SetVal([]cty.Value{cty.StringVal("my-value")}),
+		},
+		id: func(repo string, _ bool) string { return "owner:" + repo + ":test-property" },
+		update: func(repo string) []*mockResponse {
+			return patch(repo, http.StatusNoContent, "", "my-value")
+		},
+		create: func(repo string, status int, errBody string) []*mockResponse {
+			return patch(repo, status, errBody, "my-value")
+		},
+		read: func(string) []*mockResponse { return nil },
+		remove: func(repo string, status int, errBody string) []*mockResponse {
+			return patch(repo, status, errBody, nil)
+		},
+		afterUpdate: map[string]string{},
+	}
+}
+
+// The file in the mock API of github_repository_file: its content, the blob
+// SHA in the prior state and after a move, and the commits.
+const (
+	fileMoveContent = "my-content"
+	fileOldBlob     = "blob-1"
+	fileNewBlob     = "blob-2"
+	fileOldCommit   = "commit-1"
+	fileNewCommit   = "commit-2"
+)
+
+// fileMoveRead returns the GET of README.md on main in repo, which
+// answers with the file at blob, and the GET of the commit that follows it.
+func fileMoveRead(repo, blob, commit string) []*mockResponse {
+	file := fmt.Sprintf(`{"type": "file", "name": "README.md", "path": "README.md", "sha": %q, "encoding": "base64", "content": %q, "url": "https://api.github.com/repos/owner/%s/contents/README.md?ref=main"}`,
+		blob, base64.StdEncoding.EncodeToString([]byte(fileMoveContent)), repo)
+	commitBody := fmt.Sprintf(`{"sha": %q, "commit": {"message": "Add README.md", "committer": {"name": "GitHub", "email": "noreply@github.com"}}}`, commit)
+
+	return []*mockResponse{
+		{ExpectedUri: "/repos/owner/" + repo + "/contents/README.md?ref=main", ExpectedMethod: "GET", StatusCode: http.StatusOK, ResponseBody: file},
+		{ExpectedUri: "/repos/owner/" + repo + "/commits/" + commit, ExpectedMethod: "GET", StatusCode: http.StatusOK, ResponseBody: commitBody},
+	}
+}
+
+// checkFileBody returns a check that a request to commit the file sets
+// content, message and the branch main, and the blob SHA sha ("" for none).
+func checkFileBody(content, message, sha string) func(body []byte) error {
+	return func(body []byte) error {
+		var req github.RepositoryContentFileOptions
+		if err := json.Unmarshal(body, &req); err != nil {
+			return err
+		}
+		if got := string(req.Content); got != content && content != "" {
+			return fmt.Errorf("content = %q, want %q", got, content)
+		}
+		if got := req.GetMessage(); got != message {
+			return fmt.Errorf("message = %q, want %q", got, message)
+		}
+		if got := req.GetBranch(); got != "main" {
+			return fmt.Errorf("branch = %q, want main", got)
+		}
+		if got := req.GetSHA(); got != sha {
+			return fmt.Errorf("sha = %q, want %q", got, sha)
+		}
+		return nil
+	}
+}
+
+// repositoryFileMoveTestResource returns the entry of github_repository_file.
+// A rename only reads the file again; a move commits the file to the new
+// repository, on the same branch, and then deletes it from the old one with
+// the blob SHA of the prior state.
+func repositoryFileMoveTestResource() repositoryMoveTestResource {
+	return repositoryMoveTestResource{
+		name: "github_repository_file",
+		res:  resourceGithubRepositoryFile,
+		state: map[string]string{
+			"file":           "README.md",
+			"content":        fileMoveContent,
+			"branch":         "main",
+			"ref":            "main",
+			"sha":            fileOldBlob,
+			"commit_sha":     fileOldCommit,
+			"commit_message": "Add README.md",
+		},
+		config: map[string]cty.Value{
+			"file":    cty.StringVal("README.md"),
+			"content": cty.StringVal(fileMoveContent),
+			"branch":  cty.StringVal("main"),
+		},
+		computed: []string{"sha", "commit_sha", "commit_message"},
+		id:       func(repo string, _ bool) string { return repo + ":README.md:main" },
+		update:   func(repo string) []*mockResponse { return fileMoveRead(repo, fileOldBlob, fileOldCommit) },
+		create: func(repo string, status int, errBody string) []*mockResponse {
+			created := fmt.Sprintf(`{"content": {"sha": %q}, "commit": {"sha": %q}}`, fileNewBlob, fileNewCommit)
+			body := errBody
+			if status >= 200 && status < 300 {
+				body = created
+			}
+			return []*mockResponse{
+				{ExpectedUri: "/repos/owner/" + repo, ExpectedMethod: "GET", StatusCode: http.StatusOK, ResponseBody: `{"id": 43, "name": "` + repo + `", "default_branch": "main"}`},
+				{ExpectedUri: "/repos/owner/" + repo + "/branches/main", ExpectedMethod: "GET", StatusCode: http.StatusOK, ResponseBody: `{"name": "main"}`},
+				{ExpectedUri: "/repos/owner/" + repo + "/contents/README.md?ref=main", ExpectedMethod: "GET", StatusCode: http.StatusNotFound, ResponseBody: `{"message": "Not Found"}`},
+				{ExpectedUri: "/repos/owner/" + repo + "/contents/README.md", ExpectedMethod: "PUT", CheckBody: checkFileBody(fileMoveContent, "Add README.md", ""), StatusCode: status, ResponseBody: body},
+			}
+		},
+		read: func(repo string) []*mockResponse { return fileMoveRead(repo, fileNewBlob, fileNewCommit) },
+		remove: func(repo string, status int, errBody string) []*mockResponse {
+			body := errBody
+			if status >= 200 && status < 300 {
+				body = `{"commit": {"sha": "commit-3"}}`
+			}
+			return []*mockResponse{{ExpectedUri: "/repos/owner/" + repo + "/contents/README.md", ExpectedMethod: "DELETE", CheckBody: checkFileBody("", "Delete README.md", fileOldBlob), StatusCode: status, ResponseBody: body}}
+		},
+		afterUpdate: map[string]string{
+			"content":        fileMoveContent,
+			"ref":            "main",
+			"sha":            fileOldBlob,
+			"commit_sha":     fileOldCommit,
+			"commit_message": "Add README.md",
+		},
+		afterMove: map[string]string{"sha": fileNewBlob, "commit_sha": fileNewCommit},
+	}
 }
 
 // stateIn returns the prior state of rt in "old-repo" with the given
@@ -534,8 +889,11 @@ func TestDiffRepositoryMove(t *testing.T) {
 
 				for _, k := range append([]string{"repository_id"}, rt.computed...) {
 					got := false
-					if a, ok := diff.Attributes[k]; ok && a != nil {
-						got = a.NewComputed
+					// A computed map is planned on its element count.
+					for _, key := range []string{k, k + ".%"} {
+						if a, ok := diff.Attributes[key]; ok && a != nil {
+							got = a.NewComputed
+						}
 					}
 					if got != tc.wantComputed {
 						t.Errorf("%s NewComputed = %t, want %t", k, got, tc.wantComputed)
@@ -594,5 +952,101 @@ func TestDiffRepositoryMoveKeepsConfiguredKeyID(t *testing.T) {
 	}
 	if v := got.Attributes["repository_id"]; v != "43" {
 		t.Errorf("repository_id = %q, want %q", v, "43")
+	}
+}
+
+// TestRepositoryFileMoveCommitSettings checks that moving a file commits it to
+// the new repository with the configured commit message, author and email,
+// and that the delete from the old repository uses them too.
+func TestRepositoryFileMoveCommitSettings(t *testing.T) {
+	t.Parallel()
+
+	checkSettings := func(message, sha string) func(body []byte) error {
+		return func(body []byte) error {
+			var req github.RepositoryContentFileOptions
+			if err := json.Unmarshal(body, &req); err != nil {
+				return err
+			}
+			if got := req.GetMessage(); got != message {
+				return fmt.Errorf("message = %q, want %q", got, message)
+			}
+			if req.GetSHA() != sha {
+				return fmt.Errorf("sha = %q, want %q", req.GetSHA(), sha)
+			}
+			if req.GetBranch() != "main" {
+				return fmt.Errorf("branch = %q, want main", req.GetBranch())
+			}
+			if req.GetAuthor().GetName() != "Ann" || req.GetCommitter().GetEmail() != "ann@example.com" {
+				return fmt.Errorf("author = %v, committer = %v, want Ann <ann@example.com>", req.GetAuthor(), req.GetCommitter())
+			}
+			return nil
+		}
+	}
+
+	rt := repositoryFileMoveTestResource()
+	rt.state["commit_message"] = "custom message"
+	rt.state["commit_author"] = "Ann"
+	rt.state["commit_email"] = "ann@example.com"
+	rt.config["commit_message"] = cty.StringVal("custom message")
+	rt.config["commit_author"] = cty.StringVal("Ann")
+	rt.config["commit_email"] = cty.StringVal("ann@example.com")
+
+	responses := []*mockResponse{
+		{ExpectedUri: "/repos/owner/new-repo", ExpectedMethod: "GET", StatusCode: http.StatusOK, ResponseBody: `{"id": 43, "name": "new-repo"}`},
+		{ExpectedUri: "/repos/owner/new-repo", ExpectedMethod: "GET", StatusCode: http.StatusOK, ResponseBody: `{"id": 43, "name": "new-repo"}`},
+		{ExpectedUri: "/repos/owner/new-repo", ExpectedMethod: "GET", StatusCode: http.StatusOK, ResponseBody: `{"id": 43, "name": "new-repo"}`},
+		{ExpectedUri: "/repos/owner/new-repo/branches/main", ExpectedMethod: "GET", StatusCode: http.StatusOK, ResponseBody: `{"name": "main"}`},
+		{ExpectedUri: "/repos/owner/new-repo/contents/README.md?ref=main", ExpectedMethod: "GET", StatusCode: http.StatusNotFound, ResponseBody: `{"message": "Not Found"}`},
+		{ExpectedUri: "/repos/owner/new-repo/contents/README.md", ExpectedMethod: "PUT", CheckBody: checkSettings("custom message", ""), StatusCode: http.StatusCreated, ResponseBody: fmt.Sprintf(`{"commit": {"sha": %q}}`, fileNewCommit)},
+		{ExpectedUri: "/repos/owner/old-repo/contents/README.md", ExpectedMethod: "DELETE", CheckBody: checkSettings("custom message", fileOldBlob), StatusCode: http.StatusOK, ResponseBody: `{"commit": {"sha": "commit-3"}}`},
+	}
+	responses = append(responses, fileMoveRead("new-repo", fileNewBlob, fileNewCommit)...)
+
+	meta := newSequenceMockOwner(t, responses)
+	r := rt.res()
+	state, config := rt.planInputs(t, "42", cty.StringVal("new-repo"))
+
+	diff, err := r.SimpleDiff(t.Context(), state, config, meta)
+	if err != nil {
+		t.Fatalf("unexpected plan error: %v", err)
+	}
+	if a, ok := diff.Attributes["commit_message"]; ok && a != nil && a.NewComputed {
+		t.Error("commit_message NewComputed = true, want the configured value kept")
+	}
+	if a, ok := diff.Attributes["sha"]; !ok || a == nil || !a.NewComputed {
+		t.Error("sha NewComputed = false, want true")
+	}
+
+	if _, diags := r.Apply(t.Context(), state, diff, meta); diags.HasError() {
+		t.Fatalf("unexpected apply error: %v", diags)
+	}
+}
+
+// TestRepositoryFileRenameWithContentChange checks that a rename that also
+// changes the content updates the file in the renamed repository with the
+// blob SHA of the prior state, although the plan marks sha unknown.
+func TestRepositoryFileRenameWithContentChange(t *testing.T) {
+	t.Parallel()
+
+	rt := repositoryFileMoveTestResource()
+	rt.config["content"] = cty.StringVal("changed")
+
+	repo := &mockResponse{ExpectedUri: "/repos/owner/new-repo", ExpectedMethod: "GET", StatusCode: http.StatusOK, ResponseBody: `{"id": 42, "name": "new-repo"}`}
+	responses := []*mockResponse{
+		repo, repo,
+		{ExpectedUri: "/repos/owner/new-repo/contents/README.md", ExpectedMethod: "PUT", CheckBody: checkFileBody("changed", "Update README.md", fileOldBlob), StatusCode: http.StatusOK, ResponseBody: `{"commit": {"sha": "commit-4"}}`},
+	}
+	responses = append(responses, fileMoveRead("new-repo", fileNewBlob, "commit-4")...)
+
+	meta := newSequenceMockOwner(t, responses)
+	r := rt.res()
+	state, config := rt.planInputs(t, "42", cty.StringVal("new-repo"))
+
+	diff, err := r.SimpleDiff(t.Context(), state, config, meta)
+	if err != nil {
+		t.Fatalf("unexpected plan error: %v", err)
+	}
+	if _, diags := r.Apply(t.Context(), state, diff, meta); diags.HasError() {
+		t.Fatalf("unexpected apply error: %v", diags)
 	}
 }

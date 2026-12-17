@@ -69,7 +69,7 @@ func resourceGithubBranchDefault() *schema.Resource {
 			},
 		},
 
-		CustomizeDiff: customdiff.All(diffRepository, diffETag),
+		CustomizeDiff: customdiff.All(diffRepositoryMove(), diffETag),
 
 		Description: "Configures the default branch for a GitHub repository.",
 
@@ -229,6 +229,40 @@ func resourceGithubBranchDefaultRead(ctx context.Context, d *schema.ResourceData
 	return nil
 }
 
+// setDefaultBranch makes branch the default branch of repoName, renaming the current default branch when rename is
+// set, and returns the ETag of the repository response ("" after a rename, which makes the next read unconditional).
+func setDefaultBranch(ctx context.Context, client *github.Client, owner, repoName, branch string, rename, waitForRename bool) (string, error) {
+	if !rename {
+		tflog.Debug(ctx, "Setting new default branch", map[string]any{"owner": owner, "repository": repoName, "branch": branch})
+		_, resp, err := client.Repositories.Edit(ctx, owner, repoName, &github.Repository{DefaultBranch: new(branch)})
+		if err != nil {
+			return "", err
+		}
+		return resp.Header.Get("ETag"), nil
+	}
+
+	tflog.Debug(ctx, "Rename enabled, checking if branch rename is needed", map[string]any{"owner": owner, "repository": repoName, "branch": branch})
+	repository, resp, err := client.Repositories.Get(ctx, owner, repoName)
+	if err != nil {
+		return "", err
+	}
+	etag := resp.Header.Get("ETag")
+	if repository.GetDefaultBranch() != branch {
+		tflog.Debug(ctx, "Renaming branch to new default", map[string]any{"owner": owner, "repository": repoName})
+		if _, _, err := client.Repositories.RenameBranch(ctx, owner, repoName, repository.GetDefaultBranch(), branch); err != nil {
+			return "", err
+		}
+		if waitForRename {
+			if err := waitForDefaultBranch(ctx, client, owner, repoName, branch, defaultBranchRenameTimeout); err != nil {
+				return "", err
+			}
+		}
+		etag = ""
+	}
+
+	return etag, nil
+}
+
 func resourceGithubBranchDefaultUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
 	meta, _ := m.(*Owner)
 	client := meta.v3client
@@ -245,37 +279,28 @@ func resourceGithubBranchDefaultUpdate(ctx context.Context, d *schema.ResourceDa
 
 	tflog.Trace(ctx, "Updating default branch resource", map[string]any{"owner": owner, "repository": repoName, "branch": defaultBranch, "rename": rename, "resource_id": d.Id()})
 
-	var etag string
+	change, err := resolveRepositoryChange(ctx, d, meta)
+	if err != nil {
+		return diag.FromErr(err)
+	}
 
-	if rename {
-		tflog.Debug(ctx, "Rename enabled, checking if branch rename is needed", map[string]any{"owner": owner, "repository": repoName, "branch": defaultBranch, "resource_id": d.Id()})
-		repository, resp, err := client.Repositories.Get(ctx, owner, repoName)
-		if err != nil {
-			return diag.FromErr(err)
+	var etag string
+	if change.moved {
+		// The default branch is set on the new repository as configured. The old repository keeps its default branch,
+		// as it does when the resource is deleted, so there is nothing to remove from it.
+		create := func(ctx context.Context, repo string) (string, error) {
+			var err error
+			etag, err = setDefaultBranch(ctx, client, owner, repo, defaultBranch, rename, waitForRename)
+			return repo, err
 		}
-		etag = resp.Header.Get("ETag")
-		if repository.GetDefaultBranch() != defaultBranch {
-			tflog.Debug(ctx, "Renaming branch to new default", map[string]any{"resource_id": d.Id()})
-			if _, _, err := client.Repositories.RenameBranch(ctx, owner, repoName, repository.GetDefaultBranch(), defaultBranch); err != nil {
-				return diag.FromErr(err)
-			}
-			if waitForRename {
-				if err := waitForDefaultBranch(ctx, client, owner, repoName, defaultBranch, defaultBranchRenameTimeout); err != nil {
-					return diag.FromErr(err)
-				}
-			}
-			etag = ""
+		remove := func(context.Context, string, string) error { return nil }
+		if err := moveRepositoryResource(ctx, d, meta, change, create, remove); err != nil {
+			return diag.FromErr(err)
 		}
 	} else {
-		tflog.Debug(ctx, "Setting new default branch", map[string]any{"owner": owner, "repository": repoName, "branch": defaultBranch, "resource_id": d.Id()})
-		repository := &github.Repository{
-			DefaultBranch: new(defaultBranch),
-		}
-
-		if _, resp, err := client.Repositories.Edit(ctx, owner, repoName, repository); err != nil {
+		etag, err = setDefaultBranch(ctx, client, owner, repoName, defaultBranch, rename, waitForRename)
+		if err != nil {
 			return diag.FromErr(err)
-		} else {
-			etag = resp.Header.Get("ETag")
 		}
 	}
 

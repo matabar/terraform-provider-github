@@ -107,7 +107,7 @@ func resourceGithubRepositoryEnvironment() *schema.Resource {
 		},
 
 		CustomizeDiff: customdiff.All(
-			diffRepository,
+			diffRepositoryMove(),
 			resourceGithubRepositoryEnvironmentDiff,
 		),
 
@@ -295,15 +295,38 @@ func resourceGithubRepositoryEnvironmentUpdate(ctx context.Context, d *schema.Re
 	envName := d.Get("environment").(string)
 	updateData := createUpdateEnvironmentData(d)
 
-	_, _, err := client.Repositories.CreateUpdateEnvironment(ctx, owner, repoName, envName, &updateData)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
 	id, err := buildID(repoName, escapeIDPart(envName))
 	if err != nil {
 		return diag.FromErr(err)
 	}
+
+	change, err := resolveRepositoryChange(ctx, d, meta)
+	if err != nil {
+		return diag.FromErr(err)
+	}
+
+	if change.moved {
+		// The new environment gets the reviewers, wait timer and deployment branch policy settings of the
+		// configuration, as a create does.
+		create := func(ctx context.Context, repo string) (string, error) {
+			_, _, err := client.Repositories.CreateUpdateEnvironment(ctx, owner, repo, envName, &updateData)
+			return id, err
+		}
+		remove := func(ctx context.Context, repo, _ string) error {
+			_, err := client.Repositories.DeleteEnvironment(ctx, owner, repo, envName)
+			return err
+		}
+		if err := moveRepositoryResource(ctx, d, meta, change, create, remove); err != nil {
+			return diag.FromErr(err)
+		}
+
+		return nil
+	}
+
+	if _, _, err := client.Repositories.CreateUpdateEnvironment(ctx, owner, repoName, envName, &updateData); err != nil {
+		return diag.FromErr(err)
+	}
+
 	d.SetId(id)
 
 	return nil
