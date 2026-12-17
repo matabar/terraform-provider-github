@@ -881,6 +881,9 @@ type mockResponse struct {
 	ExpectedMethod  string
 	ExpectedHeaders map[string]string
 	ExpectedBody    []byte
+	// CheckBody, where set, checks a request body that ExpectedBody cannot
+	// match exactly, such as a secret value encrypted with a random nonce.
+	CheckBody func(body []byte) error
 
 	StatusCode      int
 	ResponseHeaders map[string]string
