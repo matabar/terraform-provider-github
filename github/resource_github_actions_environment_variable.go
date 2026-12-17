@@ -21,7 +21,7 @@ func resourceGithubActionsEnvironmentVariable() *schema.Resource {
 			StateContext: resourceGithubActionsEnvironmentVariableImport,
 		},
 
-		CustomizeDiff: diffRepository,
+		CustomizeDiff: diffRepositoryMove("created_at", "updated_at"),
 
 		SchemaVersion: 1,
 		StateUpgraders: []schema.StateUpgrader{
@@ -171,23 +171,42 @@ func resourceGithubActionsEnvironmentVariableUpdate(ctx context.Context, d *sche
 	varName, _ := d.Get("variable_name").(string)
 	varValue, _ := d.Get("value").(string)
 
-	varReq := github.ActionsUpdateVariableRequest{
-		Name:  new(varName),
-		Value: new(varValue),
-	}
-
-	_, err := client.Actions.UpdateEnvVariable(ctx, owner, repoName, envName, varName, varReq)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
 	id, err := buildID(repoName, escapeIDPart(envName), varName)
 	if err != nil {
 		return diag.FromErr(err)
 	}
-	d.SetId(id)
 
-	// GitHub API does not return on update so we have to lookup the variable to get timestamps.
+	change, err := resolveRepositoryChange(ctx, d, meta)
+	if err != nil {
+		return diag.FromErr(err)
+	}
+
+	if change.moved {
+		create := func(ctx context.Context, repo string) (string, error) {
+			_, err := client.Actions.CreateEnvVariable(ctx, owner, repo, envName, github.ActionsCreateVariableRequest{Name: varName, Value: varValue})
+			return id, err
+		}
+		remove := func(ctx context.Context, repo, _ string) error {
+			_, err := client.Actions.DeleteEnvVariable(ctx, owner, repo, envName, varName)
+			return err
+		}
+		if err := moveRepositoryResource(ctx, d, meta, change, create, remove); err != nil {
+			return diag.FromErr(err)
+		}
+	} else {
+		varReq := github.ActionsUpdateVariableRequest{
+			Name:  new(varName),
+			Value: new(varValue),
+		}
+
+		if _, err := client.Actions.UpdateEnvVariable(ctx, owner, repoName, envName, varName, varReq); err != nil {
+			return diag.FromErr(err)
+		}
+
+		d.SetId(id)
+	}
+
+	// GitHub API does not return on update or create so we have to lookup the variable to get timestamps.
 	if variable, err := retryUntilResourceFound(ctx, func() (*github.ActionsVariable, error) {
 		val, _, err := client.Actions.GetEnvVariable(ctx, owner, repoName, envName, varName)
 		return val, err

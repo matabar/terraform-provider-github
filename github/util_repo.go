@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/go-github/v92/github"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
 // checkRepositoryBranchExists tests if a branch exists in a repository.
@@ -147,4 +148,126 @@ func handleArchivedRepositoryError(err error, operation, resource, owner, repo s
 // specifically for delete operations, which is the most common use case.
 func handleArchivedRepoDelete(err error, resourceType, resourceName, owner, repo string) error {
 	return handleArchivedRepositoryError(err, "deletion", fmt.Sprintf("%s %s", resourceType, resourceName), owner, repo)
+}
+
+// repositoryChange describes how the repository argument of an existing resource changed in an update.
+type repositoryChange struct {
+	// oldName is the repository name in the prior state.
+	oldName string
+	// newName is the repository name in the configuration.
+	newName string
+	// newID is the ID of the repository that newName resolves to; it is 0 when the repository did not change.
+	newID int64
+	// moved is set when newName resolves to another repository than the one in the prior state, so the object has to
+	// be created in the new repository and deleted from the old one. It is not set for a rename.
+	moved bool
+}
+
+// resolveRepositoryChange resolves the repository an existing resource names during its update, for a resource that
+// plans repository changes with diffRepositoryMove. It compares the ID of the repository the new name resolves to
+// with the repository_id in the prior state: the same ID is a rename, which only changes state (it sets repository_id
+// here, and the caller sets an ID that embeds the repository name), and another ID is a move, which the caller
+// performs with moveRepositoryResource. A prior state without a repository_id is compared by looking up the old name,
+// which GitHub redirects to a renamed repository; a move is assumed only when the old name is not found, so a rename
+// never deletes the object through the old name. If a lookup fails, the prior state is kept. It returns the zero
+// value, and makes no API call, when the repository argument did not change.
+func resolveRepositoryChange(ctx context.Context, d *schema.ResourceData, meta *Owner) (repositoryChange, error) {
+	if !d.HasChange("repository") {
+		return repositoryChange{}, nil
+	}
+
+	o, n := d.GetChange("repository")
+	oldName, _ := o.(string)
+	newName, _ := n.(string)
+
+	repo, _, err := meta.v3client.Repositories.Get(ctx, meta.name, newName)
+	if err != nil {
+		// Keep the prior state, which still describes the object in the old repository.
+		d.Partial(true)
+		return repositoryChange{}, fmt.Errorf("failed to look up repository %s: %w", newName, err)
+	}
+
+	oldIDV, _ := d.GetChange("repository_id")
+	oldID, _ := oldIDV.(int)
+
+	if oldID == 0 {
+		oldRepo, _, err := meta.v3client.Repositories.Get(ctx, meta.name, oldName)
+		switch {
+		case err == nil:
+			oldID = int(oldRepo.GetID())
+		case isNotFoundError(err):
+			tflog.Debug(ctx, "No repository ID in state and old repository not found, treating the change as a move.", map[string]any{"old_repository": oldName})
+		default:
+			d.Partial(true)
+			return repositoryChange{}, fmt.Errorf("failed to look up repository %s: %w", oldName, err)
+		}
+	}
+
+	change := repositoryChange{
+		oldName: oldName,
+		newName: newName,
+		newID:   repo.GetID(),
+		moved:   oldID == 0 || int64(oldID) != repo.GetID(),
+	}
+
+	tflog.Debug(ctx, "Resolved repository change.", map[string]any{
+		"old_repository":    oldName,
+		"old_repository_id": oldID,
+		"new_repository":    newName,
+		"new_repository_id": change.newID,
+		"moved":             change.moved,
+	})
+
+	if !change.moved {
+		// The plan leaves repository_id unknown when the renamed repository could not be read at plan time.
+		if err := d.Set("repository_id", oldID); err != nil {
+			return repositoryChange{}, err
+		}
+	}
+
+	return change, nil
+}
+
+// moveRepositoryResource moves the object of a resource to the repository in change. It calls create with the new
+// repository name, and create returns the resource ID of the new object, which may come from the create response.
+// Then it sets the resource ID and repository_id to the new object's, and calls remove with the old repository name
+// and the resource ID from before the move, so remove deletes the old object and never the new one; remove must not
+// read the old object's ID from d. Creating first means a failure never loses the object: if create fails, the prior
+// state is kept, and if remove fails, the state points at the new object and the error names the leftover in the old
+// repository. The old repository may already be gone, or archived, in the same apply, so remove's not found and
+// archived errors are ignored, as the delete paths do. Both functions are required; a resource that has nothing to
+// delete in the old repository passes a remove that returns nil.
+func moveRepositoryResource(ctx context.Context, d *schema.ResourceData, meta *Owner, change repositoryChange, create func(ctx context.Context, repo string) (string, error), remove func(ctx context.Context, repo, oldID string) error) error {
+	oldID := d.Id()
+
+	id, err := create(ctx, change.newName)
+	if err != nil {
+		// Keep the prior state, which still describes the object in the old repository.
+		d.Partial(true)
+		return fmt.Errorf("failed to create in repository %s while moving from repository %s: %w", change.newName, change.oldName, err)
+	}
+
+	d.SetId(id)
+	if err := d.Set("repository_id", int(change.newID)); err != nil {
+		return err
+	}
+
+	if err := remove(ctx, change.oldName, oldID); err != nil {
+		if isNotFoundError(err) {
+			tflog.Info(ctx, "Old repository or its object not found while moving, nothing to delete.", map[string]any{"repository": change.oldName})
+			return nil
+		}
+
+		if err := handleArchivedRepositoryError(err, "deletion", "moved resource", meta.name, change.oldName); err != nil {
+			return fmt.Errorf("created in repository %s, but failed to delete from repository %s: %w", change.newName, change.oldName, err)
+		}
+	}
+
+	return nil
+}
+
+// isNotFoundError reports whether err is a GitHub API 404 response.
+func isNotFoundError(err error) bool {
+	ghErr, ok := errors.AsType[*github.ErrorResponse](err)
+	return ok && ghErr.Response.StatusCode == http.StatusNotFound
 }
