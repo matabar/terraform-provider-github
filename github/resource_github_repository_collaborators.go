@@ -27,7 +27,7 @@ func resourceGithubRepositoryCollaborators() *schema.Resource {
 		},
 
 		CustomizeDiff: customdiff.Sequence(
-			diffRepository,
+			diffRepositoryMove("invitation_ids"),
 			resourceGithubRepositoryCollaboratorsDiff,
 		),
 
@@ -447,10 +447,60 @@ func resourceGithubRepositoryCollaboratorsUpdate(ctx context.Context, d *schema.
 	tflog.Debug(ctx, "Updating repository collaborators.")
 
 	meta, _ := m.(*Owner)
+
+	repoName, _ := d.Get("repository").(string)
+
+	change, err := resolveRepositoryChange(ctx, d, meta)
+	if err != nil {
+		return diag.FromErr(err)
+	}
+
+	if !change.moved {
+		// Either the collaborators changed, or the repository was renamed, which updates them in the renamed repository.
+		invitations, err := syncRepositoryCollaborators(ctx, d, meta, repoName)
+		if err != nil {
+			return diag.FromErr(err)
+		}
+
+		if err := d.Set("invitation_ids", invitations.flattenInvitations()); err != nil {
+			return diag.FromErr(err)
+		}
+
+		return nil
+	}
+
+	// A move invites the users and adds the teams in the new repository first, then removes them from the old one. The
+	// resource ID is the ID of the repository, so it changes with the move.
+	create := func(ctx context.Context, repo string) (string, error) {
+		invitations, err := syncRepositoryCollaborators(ctx, d, meta, repo)
+		if err != nil {
+			return "", err
+		}
+
+		if err := d.Set("invitation_ids", invitations.flattenInvitations()); err != nil {
+			return "", err
+		}
+
+		return strconv.FormatInt(change.newID, 10), nil
+	}
+	remove := func(ctx context.Context, repo, _ string) error {
+		return removeRepositoryCollaborators(ctx, d, meta, repo)
+	}
+
+	if err := moveRepositoryResource(ctx, d, meta, change, create, remove); err != nil {
+		return diag.FromErr(err)
+	}
+
+	return nil
+}
+
+// syncRepositoryCollaborators makes the users and teams of repoName the ones in the configuration of d: it invites the
+// users and adds the teams that are missing, updates their permissions, and removes the others. It records
+// owner_configured in d, and returns the pending invitations.
+func syncRepositoryCollaborators(ctx context.Context, d *schema.ResourceData, meta *Owner, repoName string) (userCollaborators, error) {
 	owner := meta.name
 	isOrg := meta.IsOrganization
 
-	repoName, _ := d.Get("repository").(string)
 	usersVal, _ := d.Get("user").(*schema.Set)
 	users := usersVal.List()
 	teamsVal, _ := d.Get("team").(*schema.Set)
@@ -460,7 +510,7 @@ func resourceGithubRepositoryCollaboratorsUpdate(ctx context.Context, d *schema.
 
 	inUsers, err := getUserCollaborators(users)
 	if err != nil {
-		return diag.FromErr(err)
+		return nil, err
 	}
 
 	ownerConfigured := false
@@ -481,35 +531,58 @@ func resourceGithubRepositoryCollaboratorsUpdate(ctx context.Context, d *schema.
 			}
 
 			if err := d.Set("owner_configured", ownerConfigured); err != nil {
-				return diag.FromErr(err)
+				return nil, err
 			}
 		}
 	}
 
 	inTeams, err := getTeamCollaborators(teams)
 	if err != nil {
-		return diag.FromErr(err)
+		return nil, err
 	}
 
 	inIgnoreTeams, err := getTeamIdentities(ignoreTeams)
 	if err != nil {
-		return diag.FromErr(err)
+		return nil, err
 	}
 
 	invitations, err := updateUserCollaboratorsAndInvites(ctx, meta, owner, repoName, inUsers, inIgnoreUsers)
 	if err != nil {
-		return diag.FromErr(err)
+		return nil, err
 	}
 
 	if isOrg {
-		err := updateTeamCollaborators(ctx, meta, meta.id, owner, repoName, inTeams, inIgnoreTeams)
-		if err != nil {
-			return diag.FromErr(err)
+		if err := updateTeamCollaborators(ctx, meta, meta.id, owner, repoName, inTeams, inIgnoreTeams); err != nil {
+			return nil, err
 		}
 	}
 
-	if err = d.Set("invitation_ids", invitations.flattenInvitations()); err != nil {
-		return diag.FromErr(err)
+	return invitations, nil
+}
+
+// removeRepositoryCollaborators removes every user, invitation and team the resource manages from repoName, as its
+// delete does: the owner of a personal repository and the teams in ignore_team stay.
+func removeRepositoryCollaborators(ctx context.Context, d *schema.ResourceData, meta *Owner, repoName string) error {
+	owner := meta.name
+
+	ignoreTeamsVal, _ := d.Get("ignore_team").(*schema.Set)
+	ignoreTeams := ignoreTeamsVal.List()
+
+	inIgnoreTeams, err := getTeamIdentities(ignoreTeams)
+	if err != nil {
+		return err
+	}
+
+	tflog.Debug(ctx, fmt.Sprintf("Removing all collaborators from repository %s.", repoName))
+
+	if _, err := updateUserCollaboratorsAndInvites(ctx, meta, owner, repoName, nil, nil); err != nil {
+		return err
+	}
+
+	if meta.IsOrganization {
+		if err := updateTeamCollaborators(ctx, meta, meta.id, owner, repoName, nil, inIgnoreTeams); err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -519,28 +592,11 @@ func resourceGithubRepositoryCollaboratorsDelete(ctx context.Context, d *schema.
 	tflog.Debug(ctx, "Deleting repository collaborators.")
 
 	meta, _ := m.(*Owner)
-	owner := meta.name
-	isOrg := meta.IsOrganization
 
 	repoName, _ := d.Get("repository").(string)
-	ignoreTeamsVal, _ := d.Get("ignore_team").(*schema.Set)
-	ignoreTeams := ignoreTeamsVal.List()
 
-	inIgnoreTeams, err := getTeamIdentities(ignoreTeams)
-	if err != nil {
+	if err := removeRepositoryCollaborators(ctx, d, meta, repoName); err != nil {
 		return diag.FromErr(err)
-	}
-
-	tflog.Debug(ctx, fmt.Sprintf("Removing all collaborators from repository %s.", repoName))
-
-	if _, err := updateUserCollaboratorsAndInvites(ctx, meta, owner, repoName, nil, nil); err != nil {
-		return diag.FromErr(err)
-	}
-
-	if isOrg {
-		if err := updateTeamCollaborators(ctx, meta, meta.id, owner, repoName, nil, inIgnoreTeams); err != nil {
-			return diag.FromErr(err)
-		}
 	}
 
 	return nil
