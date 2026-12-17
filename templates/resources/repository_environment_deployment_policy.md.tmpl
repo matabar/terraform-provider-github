@@ -8,6 +8,8 @@ description: |-
 
 This resource allows you to create and manage environment deployment branch policies for a GitHub repository.
 
+~> Changing `repository` to another repository moves the policy in place: the update creates it in the same environment of the new repository, which must already exist there (for example because a `github_repository_environment` moves in the same apply), and then deletes it from the old one. The policy gets a new `policy_id` in the new repository. If the old repository is already deleted or archived, nothing is deleted from it. A renamed repository updates the policy in place. A rename or a move changes the resource `id`, which the plan still shows with its old value, so reference `repository`, `environment` and `policy_id` rather than `id` from other resources.
+
 ## Example Usage
 
 Create a branch-based deployment policy:

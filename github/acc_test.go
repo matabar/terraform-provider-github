@@ -103,6 +103,8 @@ var providerFactories = map[string]func() (*schema.Provider, error){
 
 func TestMain(m *testing.M) {
 	if os.Getenv("TF_ACC") == "" {
+		// Unit tests use mocked HTTP servers, so there is no eventual consistency to wait for.
+		defaultRetryDelay = 0
 		os.Exit(m.Run())
 	}
 
