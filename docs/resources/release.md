@@ -9,6 +9,8 @@ description: |-
 
 Resource to manage a GitHub release.
 
+~> Changing `repository` to another repository moves the release: the update creates a new release in the new repository from the configuration and then deletes the old one. The new release has a new `release_id`, `node_id`, `etag` and URLs, and its `tag_name` must be available in the new repository. Assets uploaded to the old release are not moved, because this resource does not manage them. If the old repository is already deleted or archived, nothing is deleted from it. A renamed repository updates the release in place. A rename keeps the resource `id`, and a move changes it (it is the release ID), while the plan still shows its old value, so reference `repository` and `release_id` rather than `id` from other resources.
+
 ## Example Usage
 
 ```terraform
