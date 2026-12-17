@@ -24,7 +24,7 @@ func resourceGithubRepositoryCustomProperty() *schema.Resource {
 			StateContext: resourceGithubRepositoryCustomPropertyImport,
 		},
 
-		CustomizeDiff: customdiff.All(diffRepository, resourceGithubRepositoryCustomPropertyDiff),
+		CustomizeDiff: customdiff.All(diffRepositoryMove(), resourceGithubRepositoryCustomPropertyDiff),
 
 		SchemaVersion: 1,
 		StateUpgraders: []schema.StateUpgrader{
@@ -217,15 +217,37 @@ func resourceGithubRepositoryCustomPropertyUpdate(ctx context.Context, d *schema
 		customProperty.Value = propertyValue[0]
 	}
 
-	_, err := client.Repositories.CreateOrUpdateCustomProperties(ctx, owner, repoName, []*github.CustomPropertyValue{&customProperty})
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
 	id, err := buildID(owner, repoName, propertyName)
 	if err != nil {
 		return diag.FromErr(err)
 	}
+
+	change, err := resolveRepositoryChange(ctx, d, meta)
+	if err != nil {
+		return diag.FromErr(err)
+	}
+
+	if change.moved {
+		// Set the value on the new repository first, then clear it on the old one.
+		create := func(ctx context.Context, repo string) (string, error) {
+			_, err := client.Repositories.CreateOrUpdateCustomProperties(ctx, owner, repo, []*github.CustomPropertyValue{&customProperty})
+			return id, err
+		}
+		remove := func(ctx context.Context, repo, _ string) error {
+			_, err := client.Repositories.CreateOrUpdateCustomProperties(ctx, owner, repo, []*github.CustomPropertyValue{{PropertyName: propertyName, Value: nil}})
+			return err
+		}
+		if err := moveRepositoryResource(ctx, d, meta, change, create, remove); err != nil {
+			return diag.FromErr(err)
+		}
+
+		return nil
+	}
+
+	if _, err := client.Repositories.CreateOrUpdateCustomProperties(ctx, owner, repoName, []*github.CustomPropertyValue{&customProperty}); err != nil {
+		return diag.FromErr(err)
+	}
+
 	d.SetId(id)
 
 	return nil
