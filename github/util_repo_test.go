@@ -20,8 +20,8 @@ import (
 // mock API that expects exactly the requests in responses, in that order, and
 // answers each with its response. It checks the method and the URI of each
 // request, and its body and headers where ExpectedBody, CheckBody and
-// ExpectedHeaders are set. A request out of order, or a response left unused when the test
-// ends, fails the test.
+// ExpectedHeaders are set. A request out of order, or a response left unused
+// when the test ends, fails the test.
 func newSequenceMockOwner(t *testing.T, responses []*mockResponse) *Owner {
 	t.Helper()
 

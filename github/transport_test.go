@@ -96,6 +96,13 @@ func githubApiMock(responseSequence []*mockResponse) *httptest.Server {
 			w.WriteHeader(400)
 			return
 		}
+		if tc.CheckBody != nil {
+			if err := tc.CheckBody(bodyBytes); err != nil {
+				log.Printf("[DEBUG] Error: body check failed: %v", err)
+				w.WriteHeader(400)
+				return
+			}
+		}
 
 		for key, value := range tc.ResponseHeaders {
 			w.Header().Set(key, value)
