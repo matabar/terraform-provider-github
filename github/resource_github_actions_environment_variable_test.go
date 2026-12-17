@@ -9,6 +9,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 )
 
@@ -122,7 +123,7 @@ resource "github_actions_environment_variable" "test" {
 		})
 	})
 
-	t.Run("recreates_changed_repo", func(t *testing.T) {
+	t.Run("moves_to_changed_repo", func(t *testing.T) {
 		t.Parallel()
 
 		repo := mustCreateTestRepository(t)
@@ -149,9 +150,13 @@ resource "github_actions_environment_variable" "test" {
 					Config: fmt.Sprintf(config, repo2.GetName()),
 					ConfigPlanChecks: resource.ConfigPlanChecks{
 						PreApply: []plancheck.PlanCheck{
-							plancheck.ExpectResourceAction("github_actions_environment_variable.test", plancheck.ResourceActionReplace),
+							plancheck.ExpectResourceAction("github_actions_environment_variable.test", plancheck.ResourceActionUpdate),
 						},
 					},
+					ConfigStateChecks: []statecheck.StateCheck{
+						statecheck.ExpectKnownValue("github_actions_environment_variable.test", tfjsonpath.New("repository_id"), knownvalue.Int64Exact(repo2.GetID())),
+					},
+					Check: testAccCheckGithubActionsEnvironmentVariableAbsent(t, repo.GetName(), env.GetName(), "TEST"),
 				},
 			},
 		})
@@ -185,4 +190,19 @@ resource "github_actions_environment_variable" "test" {
 			},
 		})
 	})
+}
+
+// testAccCheckGithubActionsEnvironmentVariableAbsent checks that the
+// repository environment has no actions variable named varName.
+func testAccCheckGithubActionsEnvironmentVariableAbsent(t *testing.T, repoName, envName, varName string) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		_, _, err := testAccConf.meta.v3client.Actions.GetEnvVariable(t.Context(), testAccConf.meta.name, repoName, envName, varName)
+		if err == nil {
+			return fmt.Errorf("actions variable %s still exists in environment %s of repository %s", varName, envName, repoName)
+		}
+		if isNotFoundError(err) {
+			return nil
+		}
+		return err
+	}
 }

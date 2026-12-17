@@ -79,6 +79,78 @@ func diffRepository(ctx context.Context, diff *schema.ResourceDiff, m any) error
 	return nil
 }
 
+// diffRepositoryMove returns a CustomizeDiffFunc for a resource whose Update moves it to another repository when its
+// repository argument names another repository, so a change of repository never replaces the resource. The resource
+// must have both "repository" and "repository_id" attributes, and its Update must use resolveRepositoryChange.
+//
+// A plan must take the same action as the plan Terraform repeats during apply, and a repository that cannot be read at
+// plan time (an unknown name, or one created in the same apply) can exist with another ID by then. So the diff never
+// forces a replacement for a repository change: it plans an update and marks repository_id and the given computed
+// attributes unknown, unless the new name already resolves to the stored repository ID (a rename), where they stay
+// known.
+func diffRepositoryMove(computed ...string) schema.CustomizeDiffFunc {
+	return func(ctx context.Context, diff *schema.ResourceDiff, m any) error {
+		if len(diff.Id()) == 0 || !diff.HasChange("repository") {
+			return nil
+		}
+
+		ctx = tflog.SetField(ctx, "id", diff.Id())
+
+		setComputed := func() error {
+			for _, k := range append([]string{"repository_id"}, computed...) {
+				if err := diff.SetNewComputed(k); err != nil {
+					return fmt.Errorf("failed to set new computed for %s: %w", k, err)
+				}
+			}
+			return nil
+		}
+
+		if !diff.NewValueKnown("repository") {
+			tflog.Debug(ctx, "Repository name is unknown, planning an update that resolves the repository during apply.")
+			return setComputed()
+		}
+
+		old, n := diff.GetChange("repository")
+		repoName, _ := n.(string)
+		oldRepoID, _ := diff.Get("repository_id").(int)
+		if oldRepoID == 0 {
+			tflog.Debug(ctx, "No repository ID in state, planning an update that resolves the repository during apply.", map[string]any{
+				"old_repository": old,
+				"new_repository": repoName,
+			})
+			return setComputed()
+		}
+
+		meta, _ := m.(*Owner)
+		repo, _, err := meta.v3client.Repositories.Get(ctx, meta.name, repoName)
+		if err != nil {
+			if isNotFoundError(err) {
+				tflog.Debug(ctx, "Repository not found, planning an update that resolves the repository during apply.", map[string]any{"repository": repoName})
+				return setComputed()
+			}
+
+			return fmt.Errorf("failed to look up repository %s: %w", repoName, err)
+		}
+
+		if int(repo.GetID()) == oldRepoID {
+			tflog.Debug(ctx, "Repository renamed, planning an update in place.", map[string]any{
+				"old_repository": old,
+				"new_repository": repoName,
+				"repository_id":  oldRepoID,
+			})
+			return nil
+		}
+
+		tflog.Debug(ctx, "Repository changed, planning an update that moves the resource.", map[string]any{
+			"old_repository":    old,
+			"old_repository_id": oldRepoID,
+			"new_repository":    repoName,
+			"new_repository_id": repo.GetID(),
+		})
+		return setComputed()
+	}
+}
+
 // diffSecret compares the remote_updated_at and updated_at fields to determine if the secret has changed remotely.
 func diffSecret(ctx context.Context, diff *schema.ResourceDiff, _ any) error {
 	if len(diff.Id()) == 0 {

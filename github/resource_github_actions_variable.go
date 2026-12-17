@@ -21,7 +21,7 @@ func resourceGithubActionsVariable() *schema.Resource {
 			StateContext: resourceGithubActionsVariableImport,
 		},
 
-		CustomizeDiff: diffRepository,
+		CustomizeDiff: diffRepositoryMove("created_at", "updated_at"),
 
 		SchemaVersion: 1,
 		StateUpgraders: []schema.StateUpgrader{
@@ -161,22 +161,42 @@ func resourceGithubActionsVariableUpdate(ctx context.Context, d *schema.Resource
 	varName, _ := d.Get("variable_name").(string)
 	varValue, _ := d.Get("value").(string)
 
-	varReq := github.ActionsUpdateVariableRequest{
-		Name:  new(varName),
-		Value: new(varValue),
-	}
-
-	if _, err := client.Actions.UpdateRepoVariable(ctx, owner, repoName, varName, varReq); err != nil {
-		return diag.FromErr(err)
-	}
-
 	id, err := buildID(repoName, varName)
 	if err != nil {
 		return diag.FromErr(err)
 	}
-	d.SetId(id)
 
-	// GitHub API does not return on update so we have to lookup the variable to get timestamps.
+	change, err := resolveRepositoryChange(ctx, d, meta)
+	if err != nil {
+		return diag.FromErr(err)
+	}
+
+	if change.moved {
+		create := func(ctx context.Context, repo string) (string, error) {
+			_, err := client.Actions.CreateRepoVariable(ctx, owner, repo, github.ActionsCreateVariableRequest{Name: varName, Value: varValue})
+			return id, err
+		}
+		remove := func(ctx context.Context, repo, _ string) error {
+			_, err := client.Actions.DeleteRepoVariable(ctx, owner, repo, varName)
+			return err
+		}
+		if err := moveRepositoryResource(ctx, d, meta, change, create, remove); err != nil {
+			return diag.FromErr(err)
+		}
+	} else {
+		varReq := github.ActionsUpdateVariableRequest{
+			Name:  new(varName),
+			Value: new(varValue),
+		}
+
+		if _, err := client.Actions.UpdateRepoVariable(ctx, owner, repoName, varName, varReq); err != nil {
+			return diag.FromErr(err)
+		}
+
+		d.SetId(id)
+	}
+
+	// GitHub API does not return on update or create so we have to lookup the variable to get timestamps.
 	if variable, err := retryUntilResourceFound(ctx, func() (*github.ActionsVariable, error) {
 		val, _, err := client.Actions.GetRepoVariable(ctx, owner, repoName, varName)
 		return val, err

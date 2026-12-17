@@ -649,12 +649,22 @@ The following resources are deprecated and will be removed in future versions:
 
 **CustomizeDiffFuncs** (`util_diff.go`):
 
-| Function                       | Purpose                                            |
-| ------------------------------ | -------------------------------------------------- |
-| `diffRepository`               | Force replacement on repo ID change                |
-| `diffSecret`                   | Detect remote secret drift via timestamps          |
-| `diffSecretVariableVisibility` | Validate `selected_repository_ids` vs `visibility` |
-| `diffTeam`                     | Force new resource on team ID change               |
+| Function                          | Purpose                                                                      |
+| --------------------------------- | ---------------------------------------------------------------------------- |
+| `diffRepository`                  | Force replacement on repo ID change (being replaced by `diffRepositoryMove`) |
+| `diffRepositoryMove(computed...)` | Plan a repo change as an update, with values unknown unless renamed          |
+| `diffSecret`                      | Detect remote secret drift via timestamps                                    |
+| `diffSecretVariableVisibility`    | Validate `selected_repository_ids` vs `visibility`                           |
+| `diffTeam`                        | Force new resource on team ID change                                         |
+
+**Repository Changes** (`util_diff.go`, `util_repo.go`):
+
+A resource that uses `diffRepositoryMove` (today `github_actions_variable` and `github_actions_environment_variable`) never replaces itself when its `repository` argument changes; the resources that still use `diffRepository` replace themselves until they move to it. `diffRepositoryMove` plans every change as an update, because a plan must take the same action as the plan Terraform repeats during apply, and a repository that cannot be read at plan time (an unknown name, or one created in the same apply) can exist with another ID by then. Update then resolves the change: the same repository ID is a rename, which only updates state, and another ID is a move (a state without `repository_id` looks up the old name, which GitHub redirects to a renamed repository), which creates the object in the new repository before deleting it from the old one, so a failure never loses it.
+
+| Function                                                       | Purpose                                                                                 |
+| -------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `resolveRepositoryChange(ctx, d, meta)`                        | In Update, resolve a repo change as a rename or a move                                  |
+| `moveRepositoryResource(ctx, d, meta, change, create, remove)` | Create in the new repo (returning the new ID), then delete the old object by its old ID |
 
 ### Naming Conventions
 
