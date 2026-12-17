@@ -67,7 +67,7 @@ func resourceGithubRepositoryEnvironmentDeploymentPolicy() *schema.Resource {
 		},
 
 		CustomizeDiff: customdiff.All(
-			diffRepository,
+			diffRepositoryMove("policy_id"),
 			resourceGithubRepositoryEnvironmentDeploymentPolicyDiff,
 		),
 
@@ -193,19 +193,56 @@ func resourceGithubRepositoryEnvironmentDeploymentPolicyUpdate(ctx context.Conte
 	envName := d.Get("environment").(string)
 	branchPattern := d.Get("branch_pattern").(string)
 	tagPattern := d.Get("tag_pattern").(string)
-	policyID := d.Get("policy_id").(int)
+	// The plan marks policy_id unknown when the repository change could be a move, so read the prior value.
+	oldPolicyIDV, _ := d.GetChange("policy_id")
+	policyID, _ := oldPolicyIDV.(int)
 
+	policyType := "branch"
 	pattern := branchPattern
 	if branchPattern == "" {
+		policyType = "tag"
 		pattern = tagPattern
+	}
+
+	change, err := resolveRepositoryChange(ctx, d, meta)
+	if err != nil {
+		return diag.FromErr(err)
+	}
+
+	if change.moved {
+		// The policy is created in the same environment of the new repository, which must exist there, and gets a new
+		// policy ID. The old policy is deleted with the policy ID from before the move, which d has overwritten by then.
+		create := func(ctx context.Context, repo string) (string, error) {
+			policy, _, err := client.Repositories.CreateDeploymentBranchPolicy(ctx, owner, repo, envName, github.CreateDeploymentBranchPolicyRequest{
+				Name: pattern,
+				Type: new(policyType),
+			})
+			if err != nil {
+				return "", err
+			}
+
+			if err := d.Set("policy_id", policy.GetID()); err != nil {
+				return "", err
+			}
+
+			return buildID(repo, escapeIDPart(envName), strconv.FormatInt(policy.GetID(), 10))
+		}
+		remove := func(ctx context.Context, repo, _ string) error {
+			_, err := client.Repositories.DeleteDeploymentBranchPolicy(ctx, owner, repo, envName, int64(policyID))
+			return err
+		}
+		if err := moveRepositoryResource(ctx, d, meta, change, create, remove); err != nil {
+			return diag.FromErr(err)
+		}
+
+		return nil
 	}
 
 	updateData := github.UpdateDeploymentBranchPolicyRequest{
 		Name: pattern,
 	}
 
-	_, _, err := client.Repositories.UpdateDeploymentBranchPolicy(ctx, owner, repoName, envName, int64(policyID), updateData)
-	if err != nil {
+	if _, _, err := client.Repositories.UpdateDeploymentBranchPolicy(ctx, owner, repoName, envName, int64(policyID), updateData); err != nil {
 		return diag.FromErr(err)
 	}
 
@@ -214,6 +251,11 @@ func resourceGithubRepositoryEnvironmentDeploymentPolicyUpdate(ctx context.Conte
 		return diag.FromErr(err)
 	}
 	d.SetId(id)
+
+	// The plan leaves policy_id unknown when the renamed repository could not be read at plan time.
+	if err := d.Set("policy_id", policyID); err != nil {
+		return diag.FromErr(err)
+	}
 
 	return nil
 }
