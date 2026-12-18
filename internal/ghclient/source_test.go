@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1036,9 +1037,13 @@ func TestNewSource(t *testing.T) {
 
 			dir := t.TempDir()
 
-			if _, err := NewSource(WithSourceToken("token"), WithSourceCache(dir)); err != nil {
+			first, err := NewSource(WithSourceToken("token"), WithSourceCache(dir))
+			if err != nil {
 				t.Fatalf("unexpected error creating first source: %s", err)
 			}
+
+			// Keep the first source reachable, as the lock is released if its database file is garbage collected.
+			t.Cleanup(func() { runtime.KeepAlive(first) })
 
 			got, err := NewSource(WithSourceToken("token"), WithSourceCache(dir))
 			if err == nil {
